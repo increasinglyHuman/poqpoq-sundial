@@ -4,6 +4,15 @@ All notable changes to `@poqpoq/sundial`. The project follows
 [semantic versioning](https://semver.org/); while it is 0.x, a minor version
 may change the API.
 
+## Unreleased
+
+### Babylon adapter
+
+- `cpuAlphaCanvas` option (default false, as before): the alpha-mask canvas is created with
+  `willReadFrequently`, so building an alpha layer never reads pixels back from the GPU. In Chrome that
+  readback waits behind the GPU process's queue; on a scene load full of shader compiles one wait was
+  2.75 s on the main thread (poqpoq World, 2026-12-05).
+
 ## 0.4.1 — 2026-10-24
 
 ### Babylon adapter
