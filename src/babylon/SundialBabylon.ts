@@ -184,6 +184,14 @@ export interface SundialBabylonOptions extends PagedShadowOptions {
    * and the slow result is used. Costs what the memo saves.
    */
   verifyRegistrationMemo?: boolean;
+  /**
+   * Keep the alpha-mask canvas on the CPU (`willReadFrequently`). Default false (as before). In Chrome a plain 2D
+   * canvas is GPU-backed, so building an alpha layer from it reads its pixels back from the GPU, and that readback
+   * waits behind everything the GPU process has queued: on a scene load full of shader compiles, a single wait
+   * measured 2.75 s on the main thread (poqpoq World, 2026-12-05). The mask's pixels are already on the CPU
+   * (readCoverage), so a CPU canvas loses nothing.
+   */
+  cpuAlphaCanvas?: boolean;
 }
 
 const RECEIVER_CLASSES = new Set(["StandardMaterial", "PBRMaterial"]);
@@ -475,6 +483,8 @@ export class SundialBabylon {
   private readonly memos = new WeakMap<Mesh, RegistrationMemo>();
   /** See SundialBabylonOptions.verifyRegistrationMemo. */
   verifyRegistrationMemo: boolean;
+  /** See SundialBabylonOptions.cpuAlphaCanvas. */
+  private readonly cpuAlphaCanvas: boolean;
   /**
    * Registrations since construction: `memoHits` skipped reading and hashing
    * the mesh's geometry because nothing it depends on changed; `memoMisses`
@@ -527,6 +537,7 @@ export class SundialBabylon {
     this.getCamera = options.getCamera ?? (() => scene.activeCameras?.[0] ?? scene.activeCamera);
     this.receiveNewMaterials = options.receiveNewMaterials ?? (() => true);
     this.verifyRegistrationMemo = !!options.verifyRegistrationMemo;
+    this.cpuAlphaCanvas = !!options.cpuAlphaCanvas;
     const engine = scene.getEngine() as WebGPUEngine;
     if (!engine.isWebGPU) throw new Error("Sundial needs the WebGPU engine");
     makeMainDepthReadable(engine);
@@ -792,7 +803,8 @@ export class SundialBabylon {
           if (this.disposed) return;
           const size = this.core.alphaSize;
           const canvas = new OffscreenCanvas(size, size);
-          canvas.getContext("2d")!.putImageData(new ImageData(px, size, size), 0, 0);
+          const ctx = this.cpuAlphaCanvas ? canvas.getContext("2d", { willReadFrequently: true }) : canvas.getContext("2d");
+          ctx!.putImageData(new ImageData(px, size, size), 0, 0);
           this.core.setAlphaLayer(loaded.layer, canvas, loaded.cutoff);
           loaded.state = "ready";
           if (!this.alphaRebuildPending) this.alphaReadyAt = performance.now();
