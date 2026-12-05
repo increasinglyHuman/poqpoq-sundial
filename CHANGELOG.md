@@ -4,6 +4,15 @@ All notable changes to `@poqpoq/sundial`. The project follows
 [semantic versioning](https://semver.org/); while it is 0.x, a minor version
 may change the API.
 
+## 0.1.1 (world-0.1 maintenance branch) — 2026-12-05
+
+### Babylon adapter
+
+- `cpuAlphaCanvas` option (default false, as before), cherry-picked from main (#43): the alpha-mask canvas is
+  created with `willReadFrequently`, so building an alpha layer never reads pixels back from the GPU. In Chrome
+  that readback waits behind the GPU process's queue; on a scene load full of shader compiles one wait was 2.75 s
+  on the main thread (poqpoq World, 2026-12-05). This branch is 0.1.0 plus only this change, for World's pin.
+
 ## 0.1.0 — 2026-09-23
 
 First public release. Sundial has been poqpoq World's default shadow system
