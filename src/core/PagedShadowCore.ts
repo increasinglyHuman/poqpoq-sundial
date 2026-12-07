@@ -22,7 +22,7 @@ import {
 import { minMaxWGSL } from "./minmax";
 import { writeSkinRows } from "./skin";
 import { rasterWGSL } from "./raster";
-import { LEVELS_WORD, MAX_LEVELS, MAX_REGIONS, MINMAX_TILE, PARAMS_BYTES, PARAMS_HEADER_BYTES, SHADE_WORD } from "./wgsl";
+import { COMMON_WGSL, LEVELS_WORD, MAX_LEVELS, MAX_REGIONS, MINMAX_TILE, PARAMS_BYTES, PARAMS_HEADER_BYTES, RECEIVER_WGSL, SHADE_WORD } from "./wgsl";
 
 // Sundial: a paged, cached shadow clipmap for one directional light.
 //
@@ -368,6 +368,11 @@ export class PagedShadowCore {
   private readonly paramsU32 = new Uint32Array(this.params);
   private readonly markBlock = new Float32Array(20);
   private readonly levels: LevelState[] = [];
+  /** Each level's window origin (absolute page coords) as last written to params. */
+  private readonly windowOrigin = new Int32Array(2 * MAX_LEVELS);
+  /** CPU copies of each alpha layer's uploaded mips (alpha only), for captures. */
+  private readonly alphaCopies: ({ cutoff: number; mips: Uint8Array[] } | undefined)[] = [];
+  private evaluatePipeline: GPUComputePipeline | null = null;
 
   private geometries: BuiltGeometry[] = [];
   /**
@@ -895,6 +900,8 @@ export class PagedShadowCore {
     let level = 0;
     let target = -1;
     const threshold = cutoff * 255;
+    const copy = { cutoff, mips: [] as Uint8Array[] };
+    this.alphaCopies[layer] = copy;
     while (size >= 1) {
       const canvas = new OffscreenCanvas(size, size);
       const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
@@ -919,6 +926,9 @@ export class PagedShadowCore {
         for (let i = 3; i < px.length; i += 4) px[i] = Math.min(255, px[i] * hi);
         ctx.putImageData(img, 0, 0);
       }
+      const a = new Uint8Array(size * size);
+      for (let k = 0; k < a.length; k++) a[k] = px[k * 4 + 3];
+      copy.mips.push(a);
       this.device.queue.copyExternalImageToTexture(
         { source: canvas },
         { texture: this.alphaTexture, mipLevel: level, origin: [0, 0, layer] },
@@ -1574,6 +1584,223 @@ export class PagedShadowCore {
     }
   }
 
+  // ---- capture (Ephemeris E0b): read-only, off the frame path -----------------
+
+  /** The basis a level would get if refreshed for sun direction `dir` now (pure). */
+  basisFor(dir: Vec3): { dir: Vec3; right: Vec3; up: Vec3; zMin: number; zRange: number } {
+    const d = normalize(dir);
+    const ref: Vec3 = Math.abs(d[1]) < 0.999 ? [0, 1, 0] : [0, 0, 1];
+    const right = normalize(cross(ref, d));
+    const r = this.depthRadius + 1;
+    return { dir: d, right, up: cross(d, right), zMin: dot(this.depthCentre, d) - r, zRange: 2 * r };
+  }
+
+  /** The level the next update() would refresh for sun direction `dir`, or -1 (pure). */
+  predictRefresh(dir: Vec3): number {
+    const d = normalize(dir);
+    let worst = -1;
+    let worstRatio = 1;
+    for (let l = 0; l < this.levelCount; l++) {
+      const lv = this.levels[l];
+      if (lv.invalidate) continue;
+      const angle = (Math.acos(Math.min(1, Math.max(-1, dot(lv.dir, d)))) * 180) / Math.PI;
+      const ratio = angle / (this.tuning.bandDegrees * 2 ** l);
+      if (ratio >= worstRatio) {
+        worstRatio = ratio;
+        worst = l;
+      }
+    }
+    return worst;
+  }
+
+  /** Level l as its pages were last rendered: basis, window origin and sizes. */
+  levelState(l: number) {
+    const lv = this.levels[l];
+    const pageWorld = this.finestPageWorldSize * 2 ** l;
+    return {
+      dir: [...lv.dir] as Vec3,
+      right: [...lv.right] as Vec3,
+      up: [...lv.up] as Vec3,
+      zMin: lv.zMin,
+      zRange: lv.zRange,
+      windowOrigin: [this.windowOrigin[l * 2], this.windowOrigin[l * 2 + 1]] as [number, number],
+      pageWorld,
+      texel: pageWorld / this.pageSize,
+      bandDegrees: this.tuning.bandDegrees * 2 ** l,
+    };
+  }
+
+  /** The page table as the GPU holds it: (entry, tag) u32 pairs, levels x pagesPerSide². */
+  async readPageTable(): Promise<Uint32Array> {
+    const size = this.slots * 8;
+    const staging = this.device.createBuffer({ label: "ps.capture.table", size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder({ label: "ps.capture.table" });
+    enc.copyBufferToBuffer(this.pageTableBuffer, 0, staging, 0, size);
+    this.device.queue.submit([enc.finish()]);
+    try {
+      await staging.mapAsync(GPUMapMode.READ);
+      return new Uint32Array(staging.getMappedRange().slice(0));
+    } finally {
+      staging.destroy();
+    }
+  }
+
+  /**
+   * Physical pages of the pool as f32 [n][pageSize][pageSize]: row j runs along
+   * the level's up axis, column i along right (the receiver's addressing).
+   */
+  async readPages(phys: ArrayLike<number>): Promise<Float32Array> {
+    const n = phys.length;
+    if (!n) return new Float32Array(0);
+    const s = this.pageSize;
+    const row = this.poolSize / s;
+    const bytes = s * s * 4;
+    const staging = this.device.createBuffer({ label: "ps.capture.pages", size: n * bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const enc = this.device.createCommandEncoder({ label: "ps.capture.pages" });
+    for (let k = 0; k < n; k++) {
+      const p = phys[k];
+      enc.copyTextureToBuffer(
+        { texture: this.poolTexture, origin: [(p % row) * s, Math.floor(p / row) * s, 0], aspect: "depth-only" },
+        { buffer: staging, offset: k * bytes, bytesPerRow: s * 4, rowsPerImage: s },
+        [s, s, 1],
+      );
+    }
+    this.device.queue.submit([enc.finish()]);
+    try {
+      await staging.mapAsync(GPUMapMode.READ);
+      return new Float32Array(staging.getMappedRange().slice(0));
+    } finally {
+      staging.destroy();
+    }
+  }
+
+  /**
+   * Run the receiver lookup (psVisibility, the shader receivers use) at world
+   * points with their normals (vec4 each, w unused), against the pool as it is
+   * now. Per point: visibility (1 lit, 0 shadowed) and the level it sampled
+   * after falling back (255 when no level had the page: lit).
+   */
+  async evaluateReceivers(points: Float32Array<ArrayBuffer>, normals: Float32Array<ArrayBuffer>): Promise<{ shadow: Float32Array; level: Uint8Array }> {
+    const n = points.length / 4;
+    const d = this.device;
+    if (!this.evaluatePipeline) {
+      const code = `${COMMON_WGSL}
+@group(0) @binding(0) var<storage, read> psParams: PsParams;
+@group(0) @binding(1) var<storage, read> psPageTable: array<vec2u>;
+@group(0) @binding(2) var psPool: texture_depth_2d;
+@group(0) @binding(3) var psMinMax: texture_2d<u32>;
+@group(0) @binding(4) var<storage, read> evPoints: array<vec4f>;
+@group(0) @binding(5) var<storage, read> evNormals: array<vec4f>;
+@group(0) @binding(6) var<storage, read_write> evOut: array<vec2f>;
+${RECEIVER_WGSL}
+@compute @workgroup_size(64) fn evaluate(@builtin(global_invocation_id) id: vec3u) {
+  if (id.x >= arrayLength(&evOut)) { return; }
+  psDebugLevel = -1.0;
+  let v = psVisibility(evPoints[id.x].xyz, evNormals[id.x].xyz);
+  evOut[id.x] = vec2f(v, psDebugLevel);
+}`;
+      this.evaluatePipeline = d.createComputePipeline({
+        label: "ps.capture.evaluate",
+        layout: "auto",
+        compute: { module: d.createShaderModule({ label: "ps.capture.evaluate", code }), entryPoint: "evaluate" },
+      });
+    }
+    const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST;
+    const pts = d.createBuffer({ label: "ps.capture.points", size: Math.max(16, points.byteLength), usage });
+    const nrm = d.createBuffer({ label: "ps.capture.normals", size: Math.max(16, normals.byteLength), usage });
+    const out = d.createBuffer({ label: "ps.capture.out", size: Math.max(8, n * 8), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const staging = d.createBuffer({ label: "ps.capture.outRead", size: Math.max(8, n * 8), usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    d.queue.writeBuffer(pts, 0, points);
+    d.queue.writeBuffer(nrm, 0, normals);
+    const group = d.createBindGroup({
+      layout: this.evaluatePipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: this.paramsBuffer } },
+        { binding: 1, resource: { buffer: this.pageTableBuffer } },
+        { binding: 2, resource: this.poolView },
+        { binding: 3, resource: this.minMaxTexture.createView() },
+        { binding: 4, resource: { buffer: pts } },
+        { binding: 5, resource: { buffer: nrm } },
+        { binding: 6, resource: { buffer: out } },
+      ],
+    });
+    const enc = d.createCommandEncoder({ label: "ps.capture.evaluate" });
+    const cp = enc.beginComputePass({ label: "ps.capture.evaluate" });
+    cp.setPipeline(this.evaluatePipeline);
+    cp.setBindGroup(0, group);
+    cp.dispatchWorkgroups(Math.max(1, Math.ceil(n / 64)));
+    cp.end();
+    enc.copyBufferToBuffer(out, 0, staging, 0, Math.max(8, n * 8));
+    d.queue.submit([enc.finish()]);
+    try {
+      await staging.mapAsync(GPUMapMode.READ);
+      const r = new Float32Array(staging.getMappedRange().slice(0, n * 8));
+      const shadow = new Float32Array(n);
+      const level = new Uint8Array(n);
+      for (let k = 0; k < n; k++) {
+        shadow[k] = r[k * 2];
+        level[k] = r[k * 2 + 1] < 0 ? 255 : r[k * 2 + 1];
+      }
+      return { shadow, level };
+    } finally {
+      for (const b of [pts, nrm, out, staging]) b.destroy();
+    }
+  }
+
+  /**
+   * Every non-skinned caster instance expanded to world space (indexed), with
+   * uvs, the alpha layer per triangle (255 opaque) and a dynamic flag per
+   * triangle: the exact geometry the pages were rendered from.
+   */
+  exportCasters(): { positions: Float32Array; uvs: Float32Array; indices: Uint32Array; layer: Uint8Array; dynamic: Uint8Array; skippedSkinned: number } {
+    let verts = 0;
+    let tris = 0;
+    let skippedSkinned = 0;
+    for (const g of this.groups) {
+      const geo = this.geometries[g.geometry];
+      if (geo.skin) { skippedSkinned += g.count; continue; }
+      verts += geo.vertexCount * g.count;
+      tris += (geo.indices.length / 3) * g.count;
+    }
+    const positions = new Float32Array(verts * 3);
+    const uvs = new Float32Array(verts * 2);
+    const indices = new Uint32Array(tris * 3);
+    const layer = new Uint8Array(tris);
+    const dynamic = new Uint8Array(tris);
+    const m = this.instanceMatrices;
+    let v0 = 0;
+    let t0 = 0;
+    for (const g of this.groups) {
+      const geo = this.geometries[g.geometry];
+      if (geo.skin) continue;
+      const triLayer = new Uint8Array(geo.indices.length / 3).fill(255);
+      for (const c of geo.clusters) if (c.alphaLayer !== 0xffffffff) triLayer.fill(c.alphaLayer, c.firstIndex / 3, c.firstIndex / 3 + c.triCount);
+      const vs = geo.vertices;
+      for (let i = 0; i < g.count; i++) {
+        const o = (g.first + i) * 12;
+        for (let v = 0; v < geo.vertexCount; v++) {
+          const x = vs[v * 5], y = vs[v * 5 + 1], z = vs[v * 5 + 2];
+          const w = (v0 + v) * 3;
+          for (let r = 0; r < 3; r++) positions[w + r] = m[o + r * 4] * x + m[o + r * 4 + 1] * y + m[o + r * 4 + 2] * z + m[o + r * 4 + 3];
+          uvs[(v0 + v) * 2] = vs[v * 5 + 3];
+          uvs[(v0 + v) * 2 + 1] = vs[v * 5 + 4];
+        }
+        for (let k = 0; k < geo.indices.length; k++) indices[t0 * 3 + k] = geo.indices[k] + v0;
+        layer.set(triLayer, t0);
+        if (g.dynamic) dynamic.fill(1, t0, t0 + triLayer.length);
+        v0 += geo.vertexCount;
+        t0 += triLayer.length;
+      }
+    }
+    return { positions, uvs, indices, layer, dynamic, skippedSkinned };
+  }
+
+  /** The alpha layer as uploaded: one u8 alpha array per mip (largest first), and its cutoff. */
+  alphaMask(layer: number): { size: number; cutoff: number; mips: Uint8Array[] } | null {
+    const c = this.alphaCopies[layer];
+    return c ? { size: this.alphaSize, cutoff: c.cutoff, mips: c.mips } : null;
+  }
+
   private setLevelBasis(l: number, dir: Vec3): void {
     const lv = this.levels[l];
     const ref: Vec3 = Math.abs(dir[1]) < 0.999 ? [0, 1, 0] : [0, 0, 1];
@@ -1634,6 +1861,8 @@ export class PagedShadowCore {
       const cx = Math.floor(dot(eye, r) / pageWorld);
       const cy = Math.floor(dot(eye, up) / pageWorld);
       i[base + 16] = cx - half; i[base + 17] = cy - half; i[base + 18] = 0; i[base + 19] = 0;
+      this.windowOrigin[l * 2] = cx - half;
+      this.windowOrigin[l * 2 + 1] = cy - half;
       // The scene box's page rect: its 8 corners projected on the level's basis.
       let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
       for (let k = 0; k < 8; k++) {

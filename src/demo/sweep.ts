@@ -9,6 +9,7 @@
 //                      by frame); default: the wall clock
 //   ?sweepWait=1       hold the start pose until start() (the bench starts it)
 //   ?lat=40            latitude for tod (the sun is at the equinox)
+//   ?elMin=5&elMax=45  the elevation sweep's range
 //
 // Every mode moves the sun at the same angular speed on the sky, so band
 // crossings are comparable across modes. Angles are degrees; azimuth is the
@@ -26,6 +27,9 @@ export interface SweepOptions {
   azimuth: number;
   elevation: number;
   latitude: number;
+  /** The elevation sweep's range (degrees); default EL_MIN..EL_MAX. */
+  elMin?: number;
+  elMax?: number;
 }
 
 /** Lowest elevation the time-of-day sweep reaches: below ~2° the shadows are all horizon. */
@@ -114,8 +118,9 @@ export class SunSweep {
       }
       case "el": {
         // Start at the low end, climb to EL_MAX, come back down: a triangle wave.
-        const span = EL_MAX - EL_MIN;
-        return { az: o.azimuth, el: EL_MIN + span * tri(deg / span) };
+        const lo = o.elMin ?? EL_MIN;
+        const span = (o.elMax ?? EL_MAX) - lo;
+        return { az: o.azimuth, el: lo + span * tri(deg / span) };
       }
       case "tod": {
         // At the equinox the sun moves 1° on the sky per 1° of hour angle.
@@ -141,6 +146,8 @@ export function sweepFromQuery(q: URLSearchParams, azimuth: number, elevation: n
       azimuth,
       elevation,
       latitude: q.has("lat") ? Number(q.get("lat")) : 40,
+      elMin: q.has("elMin") ? Number(q.get("elMin")) : undefined,
+      elMax: q.has("elMax") ? Number(q.get("elMax")) : undefined,
     },
     q.get("sweepWait") === "1",
   );
