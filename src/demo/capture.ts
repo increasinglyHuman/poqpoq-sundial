@@ -24,6 +24,8 @@ type FileEntry = { name: string; dtype: string; shape: number[]; role: string };
 type Resident = { ax: number; ay: number; phys: number; index: number };
 
 const QUIET_FRAMES = 3;
+/** Half-width of the bracket around a level's band crossing, in degrees of sun travel. */
+const EPS_DEG = 1e-4;
 const DRAIN_TIMEOUT = 900;
 const D = Math.PI / 180;
 
@@ -46,6 +48,10 @@ export function sunDir(azDeg: number, elDeg: number): Vec3 {
   return [-Math.cos(el) * Math.sin(az), -Math.sin(el), -Math.cos(el) * Math.cos(az)];
 }
 
+const unit = (v: Vec3): Vec3 => {
+  const n = Math.hypot(v[0], v[1], v[2]);
+  return [v[0] / n, v[1] / n, v[2] / n];
+};
 const angleDeg = (a: Vec3, b: Vec3) => Math.acos(Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2]))) / D;
 
 export class CaptureRun {
@@ -135,8 +141,30 @@ export class CaptureRun {
         if (l < 0 && this.taken[c] < this.cap && next.el >= this.targetEl(this.taken[c])) l = c;
       }
       if (l >= 0) {
+        // Bracket the level's exact crossing: hold just before it (the finer
+        // levels the sun passes on the way refresh and drain while we hold),
+        // release just past it. The release then moves the sun ~2·EPS, so the
+        // level, at ratio 1+, wins the refresh slot over finer levels whose
+        // partial drift a whole step would have pushed past theirs.
+        const before = this.h.core.levelState(l);
+        const drift = (t: number) => {
+          const a = sw.at(t);
+          return angleDeg(before.dir, unit(sunDir(a.az, a.el))) - before.bandDegrees;
+        };
+        let lo = sw.t;
+        let hi = nextT;
+        for (let it = 0; it < 40; it++) {
+          const mid = (lo + hi) / 2;
+          if (drift(mid) < 0) lo = mid;
+          else hi = mid;
+        }
+        const eps = EPS_DEG / sw.opts.degPerSec;
+        const holdT = Math.max(sw.t, hi - eps);
+        const releaseT = hi + eps;
+        const rel = sw.at(releaseT);
+        sw.t = holdT;
         sw.running = false;
-        this.pending = { level: l, nextT, seq: this.taken[l], before: this.h.core.levelState(l), nextDir };
+        this.pending = { level: l, nextT: releaseT, seq: this.taken[l], before, nextDir: sunDir(rel.az, rel.el) };
         this.state = "holdBefore";
         this.quiet = [];
         this.waited = 0;
@@ -180,7 +208,7 @@ export class CaptureRun {
           const p = this.pending!;
           if (core.predictRefresh(p.nextDir) !== p.level) {
             // Something else took the slot while we held: let it go.
-            this.log.push(`frame ${core.frameNumber}: L${p.level} no longer next; skipped`);
+            this.log.push(`frame ${core.frameNumber}: L${p.level} no longer next (L${core.predictRefresh(p.nextDir)} would refresh); skipped`);
             this.pending = null;
             this.state = "run";
             break;
