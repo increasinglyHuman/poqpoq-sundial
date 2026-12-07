@@ -16,7 +16,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { analyse, medianOf, pool, LAG } from "./sweep-stats.mjs";
+import { analyse, summarise, LAG } from "./sweep-stats.mjs";
 
 const extra = process.argv[2] ?? "";
 const port = process.env.PORT ?? 5188;
@@ -110,38 +110,23 @@ async function sweepBench() {
   console.log(`SWEEP${PROFILE ? " (PROFILE: GPU upper bounds; frame times not comparable)" : ""}: ${rounds} interleaved rounds x ${sampleMs} ms, lag ${LAG}`);
   console.log(`${meta.sundialSha} · Babylon ${meta.babylon} · ${meta.adapter.description || meta.adapter.vendor} · driver ${meta.driver} · ${meta.browser}`);
   const runs = [];
-  const results = {};
   for (const [name, view] of views) {
-    const acc = Object.fromEntries(modes.map((m) => [m, []]));
     for (let r = 0; r < rounds; r++) {
       for (const m of modes) {
         await load(`mode=off&trees=10&${view}`, 1500);
         await load(`${sweepQuery(m)}&${view}`, 2000);
         const run = await page.evaluate((ms) => window.sundial.sweepBench(ms), sampleMs);
-        acc[m].push(run);
         runs.push({ view: name, mode: m, round: r, run });
         const a = analyse(run);
         console.log(`  ${name} ${m} r${r}: ${run.frames} frames  p99 ${a.frame.p99?.toFixed(2)}  refreshes ${a.refresh.n}  backlog ${a.backlogMax}`);
       }
     }
-    results[name] = {};
-    for (const m of modes) {
-      const perRound = acc[m].map((run) => analyse(run));
-      results[name][m] = { query: sweepQuery(m), medianOfRounds: medianOf(perRound), pooled: analyse(pool(acc[m])), rounds: perRound };
-    }
-    // The README's own test: a sweep's p99 against the static sun's, same view.
-    // In fast sweeps nearly every frame refreshes a level, so refresh vs rest
-    // within the run has almost no "rest"; this comparison does not need one.
-    const vs = (get) => {
-      const base = results[name].static ? get(results[name].static.pooled) : null;
-      for (const m of modes) {
-        const p99 = get(results[name][m].pooled);
-        results[name][m][get.key] = base && p99 != null ? p99 / base - 1 : null;
-      }
-    };
-    vs(Object.assign((p) => p.frame.p99, { key: "p99VsStatic" }));
-    vs(Object.assign((p) => p.gpu?.frame.p99 ?? null, { key: "gpuP99VsStatic" }));
   }
+  // Per view and mode, incl. the README's own test: a sweep's p99 against the
+  // static sun's, same view. In fast sweeps nearly every frame refreshes a
+  // level, so refresh vs rest within the run has almost no "rest".
+  const results = summarise(runs);
+  for (const [name] of views) for (const m of modes) results[name][m] = { query: sweepQuery(m), ...results[name][m] };
   const f = (x, d = 2) => (x == null ? "—" : x.toFixed(d)).padStart(7);
   const pctf = (x) => (x == null ? "—" : `${(x * 100).toFixed(1)}%`).padStart(7);
   const n = (x) => `(${x})`.padEnd(7);

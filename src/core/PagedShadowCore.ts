@@ -1423,8 +1423,8 @@ export class PagedShadowCore {
       }
     }
     const tr = this.trace;
-    if (tr) {
-      const slot = tr.n % tr.cap;
+    if (tr && tr.n < tr.cap) {
+      const slot = tr.n;
       enc.copyBufferToBuffer(this.counterBuffer, 0, tr.gpu, slot * COUNTER_COUNT * 4, COUNTER_COUNT * 4);
       tr.frame[slot] = this.frame;
       tr.level[slot] = this.refreshLevel;
@@ -1442,8 +1442,9 @@ export class PagedShadowCore {
   }
 
   /**
-   * Start a per-frame trace (see FrameTrace) of up to `capacity` frames; past
-   * that it keeps the most recent ones. Costs one 64-byte GPU copy per frame
+   * Start a per-frame trace (see FrameTrace) of the next `capacity` frames;
+   * once full it records nothing more, so a host recording the same frames
+   * with the same capacity stays aligned with it. Costs one 64-byte GPU copy per frame
    * and the buffer (capacity x 64 bytes). A trace already running is dropped.
    */
   startTrace(capacity = 16384): void {
@@ -1465,8 +1466,7 @@ export class PagedShadowCore {
     const tr = this.trace;
     if (!tr) return null;
     this.trace = null;
-    const frames = Math.min(tr.n, tr.cap);
-    const first = tr.n > tr.cap ? tr.n % tr.cap : 0;
+    const frames = tr.n;
     const out: FrameTrace = {
       frames,
       frame: new Uint32Array(frames),
@@ -1483,12 +1483,11 @@ export class PagedShadowCore {
       await tr.gpu.mapAsync(GPUMapMode.READ);
       const c = new Uint32Array(tr.gpu.getMappedRange());
       for (let i = 0; i < frames; i++) {
-        const slot = (first + i) % tr.cap;
-        const o = slot * COUNTER_COUNT;
-        out.frame[i] = tr.frame[slot];
-        out.levelRefreshed[i] = tr.level[slot];
-        out.refreshDrift[i] = tr.drift[slot];
-        out.backlog[i] = tr.backlog[slot];
+        const o = i * COUNTER_COUNT;
+        out.frame[i] = tr.frame[i];
+        out.levelRefreshed[i] = tr.level[i];
+        out.refreshDrift[i] = tr.drift[i];
+        out.backlog[i] = tr.backlog[i];
         out.requested[i] = c[o + C_REQUESTED];
         out.allocated[i] = c[o + C_ALLOC];
         out.rendered[i] = Math.min(c[o + C_RENDER], this.tuning.renderBudget);

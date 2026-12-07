@@ -432,6 +432,8 @@ async function main() {
     gpu: new Map<number, [number, number, number]>(),
     lastStats: -1,
   };
+  // The core trace has the same capacity and also keeps the FIRST frames, so
+  // both stop together and the join by core frame stays complete.
   if (sweep) scene.onAfterRenderObservable.add(() => {
     if (!tr.on || tr.n >= TRACE_CAP) return;
     const i = tr.n++;
