@@ -7,7 +7,7 @@
 //
 // SWEEP=1 (Ephemeris B0): sun sweeps instead of shadow modes. Sundial only,
 // movers frozen, profiling OFF; every frame is recorded (sweepBench) and read
-// back once at the end. MODES defaults to the seven below; sampleMs to 60000 (a
+// back once at the end. MODES defaults to B0's seven (B0_MODES); sampleMs to 60000 (a
 // whole fast daylight arc). PROFILE=1 is the separate GPU-pass run: profiling
 // on, so its frame times are not comparable, and its GPU ms are upper bounds.
 // Writes OUT (default bench-out/B0-<time>/): summary.json and runs.json.gz.
@@ -46,8 +46,14 @@ const SWEEP_MODES = {
   "el-fast": "sweep=el&rate=fast",
   "tod-slow": "sweep=tod&rate=slow",
   "tod-fast": "sweep=tod&rate=fast",
+  // B0b: World's sky-clock presets (rate 24 and 144: 0.1 and 0.6 °/s on the
+  // sky). Named for clean labels; not in the default set, so SWEEP=1 alone
+  // still reproduces B0. MODES=static,tod-r24,tod-r144 runs them.
+  "tod-r24": "sweep=tod&rate=0.1",
+  "tod-r144": "sweep=tod&rate=0.6",
 };
-const modes = (process.env.MODES ?? (SWEEP ? Object.keys(SWEEP_MODES).join(",") : "off,csm&tier=medium,csm&tier=high,sundial")).split(",");
+const B0_MODES = ["static", "static-low", "az-fast", "el-slow", "el-fast", "tod-slow", "tod-fast"];
+const modes = (process.env.MODES ?? (SWEEP ? B0_MODES.join(",") : "off,csm&tier=medium,csm&tier=high,sundial")).split(",");
 
 const browser = await chromium.launch({
   executablePath: exe,

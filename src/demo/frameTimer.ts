@@ -30,6 +30,13 @@ export class GpuFrameTimer {
     if (!this.supported) return;
     this.querySet = device.createQuerySet({ label: "bench.frameTimer", type: "timestamp", count: 2 });
     this.resolve = device.createBuffer({ label: "bench.frameTimer.resolve", size: 256, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+    // Prime the query set: the first timestamp written to a fresh query set
+    // came back stale (a span of 0.5-211 s, or end < begin) on Intel Xe-LPG /
+    // Chromium 149, so the first traced frame of every fresh page was wrong.
+    const enc = device.createCommandEncoder({ label: "bench.frameTimer.prime" });
+    enc.beginComputePass({ timestampWrites: { querySet: this.querySet, beginningOfPassWriteIndex: 0, endOfPassWriteIndex: 1 } }).end();
+    enc.resolveQuerySet(this.querySet, 0, 2, this.resolve, 0);
+    device.queue.submit([enc.finish()]);
   }
 
   start(): void {
