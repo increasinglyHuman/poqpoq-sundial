@@ -63,6 +63,8 @@ const E1_CONFIGS = {
   // The forest real-time cell (L1's spike) and the per-level-slot variant.
   pb8min1: "prebuild=8&prebuildMin=1",
   lvl8b8: "prebuild=8&blend=8&prebuildSlots=level&prebuildMin=0",
+  // The same coverage without the blend: lvl8 vs lvl8b8 isolates the blend.
+  lvl8: "prebuild=8&prebuildSlots=level&prebuildMin=0",
 };
 const E1_MODES = ["static", "tod-r24", "tod-r144"].flatMap((m) => ["pb0", "pb8", "pb8b8"].map((c) => `${m}+${c}`));
 const modeQuery = (m) => {
