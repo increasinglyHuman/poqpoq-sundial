@@ -17,6 +17,7 @@ import { buildWorld, SIM } from "./world";
 import { buildCharacters } from "./skinned";
 import { sweepFromQuery } from "./sweep";
 import { GpuFrameTimer } from "./frameTimer";
+import { CaptureRun } from "./capture";
 
 type Mode = "sundial" | "csm" | "off";
 
@@ -308,6 +309,44 @@ async function main() {
   let frameMs = 16;
   let t = startT;
   let frameStart = 0;
+  // ?capture=1 (Ephemeris E0b, see capture.ts): needs ?sweep=el&sweepDt=.
+  let capture: CaptureRun | null = null;
+  if (q.get("capture") === "1" && sweep) {
+    const internals = sundial as unknown as {
+      depthOf: (c: typeof camera) => GPUTexture | undefined;
+      frameInput: { pixelWorldSizeAt1m: number };
+    };
+    // The world camera's depth (as the adapter marks from) and its clip-to-world
+    // matrix. Camera and scene are static during a capture, so the depth read
+    // after any rendered frame is the same.
+    const inv = new Matrix();
+    capture = new CaptureRun(
+      {
+        core: sundial.core,
+        sweep,
+        depth: () => {
+          const texture = sundial.core.frameNumber > 30 ? internals.depthOf(camera) : undefined;
+          if (!texture) return null;
+          camera.getTransformationMatrix().invertToRef(inv);
+          return { texture, invViewProj: new Float32Array(inv.m) };
+        },
+        device: (engine as unknown as { _device: GPUDevice })._device,
+        eye: () => [camera.globalPosition.x, camera.globalPosition.y, camera.globalPosition.z],
+        pixelWorldSizeAt1m: () => internals.frameInput.pixelWorldSizeAt1m,
+        view: () => ({
+          cam: q.get("cam"),
+          position: camera.globalPosition.asArray(),
+          target: camera.getTarget().asArray(),
+          fov: camera.fov,
+          width: engine.getRenderWidth(),
+          height: engine.getRenderHeight(),
+        }),
+        query: location.search,
+      },
+      q,
+    );
+    scene.onAfterRenderObservable.add(() => capture!.afterRender());
+  }
   scene.onBeforeRenderObservable.add(() => {
     frameStart = performance.now();
     const dt = engine.getDeltaTime() / 1000;
@@ -324,6 +363,7 @@ async function main() {
       camera.setTarget(camera.position.add(walkDir.scale(10)).add(new Vector3(0, -2, 0)));
     }
     if (sweep) {
+      capture?.beforeStep();
       const s = sweep.step();
       state.azimuth = s.az;
       state.elevation = s.el;
@@ -517,6 +557,7 @@ async function main() {
     bench,
     sweepBench,
     sweep,
+    capture: () => capture,
     thinMover: () => thinMover, sundial, scene, engine, state, setMode, stats: () => sundial.core.stats };
   engine.runRenderLoop(() => scene.render());
   window.addEventListener("resize", () => engine.resize());

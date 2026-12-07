@@ -452,6 +452,14 @@ time from two timestamps per frame, level refreshes, refresh backlog, page
 counters), reads it back once at the end, and writes `bench-out/`;
 `PROFILE=1` adds Sundial's pass timings (upper bounds, a separate run).
 
+Shadow-page captures for Ephemeris E0b (`src/demo/capture.ts`, format
+ephemeris-capture/1): `?capture=1` with an el sweep and `sweepDt` holds the
+sun around each chosen L3–L6 refresh and records the level's pages before
+it, every redraw frame, and after it, plus receivers (with Sundial's own
+lookup at each) and the casters expanded to world space.
+`VIEW=village PASS=low node scripts/capture.mjs` writes it to disk; nothing
+leaves the machine.
+
 ## Credits
 
 Designed and directed by Allen Partridge ([p0qp0q](https://poqpoq.com)) for
