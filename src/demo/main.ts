@@ -17,7 +17,7 @@ import { buildWorld, SIM } from "./world";
 import { buildCharacters } from "./skinned";
 import { sweepFromQuery } from "./sweep";
 import { GpuFrameTimer } from "./frameTimer";
-import { CaptureRun } from "./capture";
+import { CaptureRun, sunDir } from "./capture";
 
 type Mode = "sundial" | "csm" | "off";
 
@@ -149,6 +149,10 @@ async function main() {
     staticCache: q.get("cache") !== "0",
     dynamicBudget: num("dynBudget", 64),
     clipDistances: q.get("clip") !== "0",
+    // ?prebuild=N&blend=M (Ephemeris E1): prebuild each level's next light basis
+    // over N frames before its crossing, then blend from the old map over M.
+    // ?prebuildSlots=1|level (one shared staging map, or one per level), ?prebuildMin=2.
+    prebuildSlots: num("prebuild", 0) > 0 ? (q.get("prebuildSlots") === "level" ? 7 : num("prebuildSlots", 1)) : 0,
   });
   // The lab reports GPU pass times, so it profiles by default (the library does
   // not). ?profile=0 measures what running without timestamps saves.
@@ -219,6 +223,25 @@ async function main() {
   sundial.addReceivers(world.materials);
   sundial.core.tuning.debugMode = q.get("debug") === "1" ? 1 : 0;
   sundial.core.tuning.lodBias = num("lodBias", 0);
+  sundial.core.tuning.prebuildFrames = num("prebuild", 0);
+  sundial.core.tuning.blendFrames = num("blend", 0);
+  sundial.core.tuning.prebuildMin = num("prebuildMin", 2);
+  if (sweep && sundial.core.tuning.prebuildFrames > 0) {
+    // The sweep is the sun's known path: k frames ahead at this frame's step.
+    // On the wall clock, the frame time is smoothed and clamped: one hitch
+    // frame must not make a far crossing look a few frames away.
+    const fixed = sweep.opts.fixedDt;
+    let dtAvg = 1 / 60;
+    let lastT = sweep.t;
+    sundial.sunAhead = (k) => {
+      if (fixed === null && sweep.t !== lastT) {
+        dtAvg += 0.1 * (Math.min(1 / 20, Math.max(1 / 480, sweep.t - lastT)) - dtAvg);
+        lastT = sweep.t;
+      }
+      const a = sweep.at(sweep.t + k * (fixed ?? dtAvg));
+      return sunDir(a.az, a.el);
+    };
+  }
   // ?minmax=0: full PCF everywhere, no min/max atlas (A/B for the early-out).
   sundial.core.tuning.minMaxEarlyOut = q.get("minmax") !== "0";
   sundial.core.markStride = num("stride", 2);
@@ -547,6 +570,21 @@ async function main() {
       rendered: col(core?.rendered),
       deferred: col(core?.deferred),
       dynamicPages: col(core?.dynamicPages),
+      // Prebuild (?prebuild=): staging pages rendered; per-level bitmasks; the blend frame.
+      prebuild: sundial.core.tuning.prebuildFrames > 0
+        ? {
+            frames: sundial.core.tuning.prebuildFrames,
+            blend: sundial.core.tuning.blendFrames,
+            min: sundial.core.tuning.prebuildMin,
+            slots: sundial.core.stagingCount,
+          }
+        : null,
+      staged: col(core?.staged, 0),
+      prebuildLevels: col(core?.prebuildLevels, 0),
+      swapLevels: col(core?.swapLevels, 0),
+      blendLevels: col(core?.blendLevels, 0),
+      prebuildFallback: col(core?.prebuildFallback, 0),
+      blendFrame: col(core?.blendFrame, -1),
       gpuMarkMs: sundial.core.profiling ? gpu(0) : null,
       gpuComputeMs: sundial.core.profiling ? gpu(1) : null,
       gpuRasterMs: sundial.core.profiling ? gpu(2) : null,

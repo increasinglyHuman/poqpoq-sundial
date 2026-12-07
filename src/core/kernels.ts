@@ -1,4 +1,4 @@
-import { COMMON_WGSL, MAX_LEVELS } from "./wgsl";
+import { COMMON_WGSL, MAX_MAPS } from "./wgsl";
 
 // Counter slots in the `counters` buffer.
 export const C_FREE = 0;
@@ -18,6 +18,8 @@ export const C_DYN_DEFERRED = 12;
 /** (dynamic cluster instance, page) pairs; stored from the END of each pair list, downwards. */
 export const C_DYN_OPAQUE_PAIRS = 13;
 export const C_DYN_ALPHA_PAIRS = 14;
+/** Staging (prebuild) pages listed for rendering this frame. */
+export const C_STAGED = 15;
 /** Scalar counters: the ones cleared every frame and read back for stats. */
 export const COUNTER_COUNT = 16;
 /**
@@ -28,8 +30,12 @@ export const COUNTER_COUNT = 16;
  * window-local page coords. Not read back.
  */
 export const C_LEVEL_RECT = COUNTER_COUNT;
+/** Per map: requested pages that still need a full render (staging maps only). Not read back. */
+export const C_MAP_PENDING = C_LEVEL_RECT + 4 * MAX_MAPS;
+/** Per map: pages its staging list took this frame. Not read back. */
+export const C_MAP_STAGED = C_MAP_PENDING + MAX_MAPS;
 /** u32 words in the counters buffer. */
-export const COUNTER_WORDS = COUNTER_COUNT + 4 * MAX_LEVELS;
+export const COUNTER_WORDS = C_MAP_STAGED + MAX_MAPS;
 
 /** Frames a page may go unrequested before it is preferred for eviction. */
 const OLD_AGE = 30;
@@ -123,6 +129,8 @@ const W_RENDER_LIST: u32 = ${w.renderList}u;
 const W_INDIRECT: u32 = ${w.indirect}u;
 const W_DISPATCH: u32 = ${w.dispatch}u;
 const C_LEVEL_RECT: u32 = ${C_LEVEL_RECT}u;
+const C_MAP_PENDING: u32 = ${C_MAP_PENDING}u;
+const C_MAP_STAGED: u32 = ${C_MAP_STAGED}u;
 const MAX_PAIRS: u32 = ${maxPairs}u;
 // Static cache: the page's live depth is out of date where dynamic casters
 // moved, but its static depth (staticPool) is good. Such a page is not valid
@@ -131,7 +139,8 @@ const MAX_PAIRS: u32 = ${maxPairs}u;
 // receivers test PS_VALID alone.
 const PS_STALE: u32 = 0x40000u;
 
-fn slotCount() -> u32 { return psParams.grid.x * psParams.grid.y * psParams.grid.y; }
+// Every slot of every map: the live levels, then the staging maps.
+fn slotCount() -> u32 { return psMapCount() * psParams.grid.y * psParams.grid.y; }
 
 // Absolute page coords that local slot (sx, sy) of a level currently stands for.
 fn slotPage(lv: PsLevel, local: u32, n: u32) -> vec2i {
@@ -194,6 +203,71 @@ fn boxPageRect(b: PsBox, lv: PsLevel, n: i32) -> vec4i {
   return pageRectLs(lv, vec2f(dot(b.c, ax), dot(b.c, ay)), h, n);
 }
 
+// K0s (prebuild): at a level's crossing its staging map, rendered in the new
+// basis, becomes the level and the level's old map moves into the staging
+// map (kept for a blend, or released). The host already swapped the two
+// bases in the params; this swaps the table rows and, when the requests were
+// marked last frame (markInto), the requests too. One thread per slot of a
+// staging map.
+@compute @workgroup_size(64)
+fn swapMaps(@builtin(global_invocation_id) gid: vec3u) {
+  let perLevel = psParams.grid.y * psParams.grid.y;
+  let m = psParams.grid.x + gid.x / perLevel;
+  if (m >= psMapCount()) { return; }
+  let lv = psParams.levels[m];
+  if (lv.flags.y == 0u) { return; }
+  let i = gid.x % perLevel;
+  let a = (lv.flags.y - 1u) * perLevel + i;
+  let b = m * perLevel + i;
+  let t = psPageTable[a];
+  psPageTable[a] = psPageTable[b];
+  psPageTable[b] = t;
+  if ((lv.flags.w & 2u) != 0u) {
+    let r = psRequests[a];
+    psRequests[a] = psRequests[b];
+    psRequests[b] = r;
+  }
+}
+
+// K0s, second half: physical pages name their owning slot; follow the swap.
+@compute @workgroup_size(64)
+fn swapOwners(@builtin(global_invocation_id) gid: vec3u) {
+  let p = gid.x;
+  if (p >= psParams.pool.w) { return; }
+  let owner = work[W_PHYS_OWNER + p];
+  if (owner == 0u) { return; }
+  let perLevel = psParams.grid.y * psParams.grid.y;
+  let slot = owner - 1u;
+  let map = slot / perLevel;
+  var to = PS_NONE;
+  if (map >= psParams.grid.x) {
+    let y = psParams.levels[map].flags.y;
+    if (y != 0u) { to = y - 1u; }
+  } else {
+    for (var m = psParams.grid.x; m < psMapCount(); m++) {
+      if (psParams.levels[m].flags.y == map + 1u) { to = m; }
+    }
+  }
+  if (to != PS_NONE) { work[W_PHYS_OWNER + p] = to * perLevel + slot % perLevel + 1u; }
+}
+
+// K0r: free every page of a staging map flagged for release (a blend ended,
+// or a prebuild was dropped or is starting over). After the swap.
+@compute @workgroup_size(64)
+fn releaseMaps(@builtin(global_invocation_id) gid: vec3u) {
+  let perLevel = psParams.grid.y * psParams.grid.y;
+  let m = psParams.grid.x + gid.x / perLevel;
+  if (m >= psMapCount() || (psParams.levels[m].flags.w & 1u) == 0u) { return; }
+  let idx = m * perLevel + gid.x % perLevel;
+  let e = psPageTable[idx];
+  if ((e.x & PS_MAPPED) != 0u) { work[W_PHYS_OWNER + (e.x & PS_PHYS_MASK)] = 0u; }
+  psPageTable[idx] = vec2u(0u, 0u);
+  // Requests marked last frame (markInto) were for the map being released;
+  // marked this frame (FrameInput.depth, before this pass) they are already
+  // the newly armed map's, and are kept.
+  if ((psParams.levels[m].flags.w & 4u) != 0u) { psRequests[idx] = 0u; }
+}
+
 // K1: retag scrolled slots, apply level invalidation, gather requests.
 @compute @workgroup_size(64)
 fn updateSlots(@builtin(global_invocation_id) gid: vec3u) {
@@ -212,10 +286,16 @@ fn updateSlots(@builtin(global_invocation_id) gid: vec3u) {
   }
   var requested = psRequests[idx] != 0u;
   // The coarsest level stays resident over the whole scene, so a missing
-  // fine page always has something to fall back to.
-  if (level == psParams.grid.x - 1u &&
+  // fine page always has something to fall back to; so does the coarsest
+  // level's staging map, which becomes that level at its swap.
+  let staging = level >= psParams.grid.x;
+  let coarsest = select(level, u32(lv.window.z) - 1u, staging && lv.window.z > 0);
+  if (coarsest == psParams.grid.x - 1u && (!staging || lv.window.z > 0) &&
       page.x >= lv.scene.x && page.y >= lv.scene.y && page.x <= lv.scene.z && page.y <= lv.scene.w) {
     requested = true;
+  }
+  if (staging && requested && (e.x & (PS_VALID | PS_STALE)) == 0u) {
+    atomicAdd(&counters[C_MAP_PENDING + level], 1u);
   }
   if (requested) {
     atomicAdd(&counters[${C_REQUESTED}], 1u);
@@ -229,7 +309,7 @@ fn updateSlots(@builtin(global_invocation_id) gid: vec3u) {
 // K2: moving casters and edits dirty the pages their light-space bounds touch.
 @compute @workgroup_size(64)
 fn invalidateRegions(@builtin(global_invocation_id) gid: vec3u) {
-  let nl = psParams.grid.x;
+  let nl = psMapCount();
   let r = gid.x / nl;
   let level = gid.x % nl;
   if (r >= psParams.misc.x) { return; }
@@ -252,7 +332,7 @@ fn invalidateRegions(@builtin(global_invocation_id) gid: vec3u) {
 // full render (that kernel clears PS_STALE with PS_VALID).
 @compute @workgroup_size(64)
 fn markDynamicRegions(@builtin(global_invocation_id) gid: vec3u) {
-  let nl = psParams.grid.x;
+  let nl = psMapCount();
   let r = gid.x / nl;
   let level = gid.x % nl;
   if (r >= dynRegionCount()) { return; }
@@ -335,24 +415,41 @@ fn allocate(@builtin(global_invocation_id) gid: vec3u) {
 fn buildRenderListCoarse(@builtin(global_invocation_id) gid: vec3u) {
   let perLevel = psParams.grid.y * psParams.grid.y;
   if (gid.x >= perLevel) { return; }
-  listPage((psParams.grid.x - 1u) * perLevel + gid.x);
+  _ = listPage((psParams.grid.x - 1u) * perLevel + gid.x);
 }
 
 @compute @workgroup_size(64)
 fn buildRenderListFine(@builtin(global_invocation_id) gid: vec3u) {
   if (gid.x >= (psParams.grid.x - 1u) * psParams.grid.y * psParams.grid.y) { return; }
-  listPage(gid.x);
+  _ = listPage(gid.x);
 }
 
-fn listPage(idx: u32) {
+// K5s: the staging maps' pages, after every live page (they never take the
+// budget from a live page). Each map renders about pending / framesLeft pages
+// a frame, so its prebuild spreads over the frames before its crossing.
+@compute @workgroup_size(64)
+fn buildStagingList(@builtin(global_invocation_id) gid: vec3u) {
+  let perLevel = psParams.grid.y * psParams.grid.y;
+  let idx = psParams.grid.x * perLevel + gid.x;
   if (idx >= slotCount() || work[W_SLOT_STATE + idx] == 0u) { return; }
   let e = psPageTable[idx];
-  // A stale page's static depth is good: the dynamic list takes it.
   if ((e.x & PS_MAPPED) == 0u || (e.x & (PS_VALID | PS_STALE)) != 0u) { return; }
+  let m = idx / perLevel;
+  let left = max(psParams.levels[m].flags.z, 1u);
+  let cap = (atomicLoad(&counters[C_MAP_PENDING + m]) + left - 1u) / left;
+  if (atomicAdd(&counters[C_MAP_STAGED + m], 1u) >= cap) { return; }
+  if (listPage(idx)) { atomicAdd(&counters[${C_STAGED}], 1u); }
+}
+
+fn listPage(idx: u32) -> bool {
+  if (idx >= slotCount() || work[W_SLOT_STATE + idx] == 0u) { return false; }
+  let e = psPageTable[idx];
+  // A stale page's static depth is good: the dynamic list takes it.
+  if ((e.x & PS_MAPPED) == 0u || (e.x & (PS_VALID | PS_STALE)) != 0u) { return false; }
   let r = atomicAdd(&counters[${C_RENDER}], 1u);
   if (r >= psParams.grid.w) {
     atomicAdd(&counters[${C_DEFERRED}], 1u);
-    return;
+    return false;
   }
   work[W_RENDER_LIST + r] = idx;
   work[W_SLOT_RENDER + idx] = r;
@@ -367,6 +464,7 @@ fn listPage(idx: u32) {
   atomicMax(&counters[o + 1u], n - local.y);
   atomicMax(&counters[o + 2u], local.x + 1u);
   atomicMax(&counters[o + 3u], local.y + 1u);
+  return true;
 }
 
 @compute @workgroup_size(1)
@@ -406,6 +504,11 @@ fn buildDynamicListFine(@builtin(global_invocation_id) gid: vec3u) {
   listDynamicPage(gid.x);
 }
 
+@compute @workgroup_size(64)
+fn buildDynamicListStaging(@builtin(global_invocation_id) gid: vec3u) {
+  listDynamicPage(psParams.grid.x * psParams.grid.y * psParams.grid.y + gid.x);
+}
+
 fn listDynamicPage(idx: u32) {
   if (idx >= slotCount() || work[W_SLOT_STATE + idx] == 0u) { return; }
   let e = psPageTable[idx];
@@ -429,7 +532,7 @@ fn finalizeDynamicList() {
 
 // Each level's rect of rendered pages, absolute page coords (min.xy, max.zw);
 // empty (min > max) where the level renders nothing this frame.
-var<workgroup> renderedRects: array<vec4i, PS_MAX_LEVELS>;
+var<workgroup> renderedRects: array<vec4i, PS_MAX_MAPS>;
 // Static pages this frame (x), and the room the dynamic pairs left in the
 // opaque (y) and alpha (z) lists.
 var<workgroup> cullLimits: vec3u;
@@ -442,7 +545,7 @@ var<workgroup> cullLimits: vec3u;
 fn cullClusters(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invocation_index) li: u32) {
   let n = i32(psParams.grid.y);
   // One load per level per workgroup instead of four atomics per level per thread.
-  if (li < psParams.grid.x) {
+  if (li < psMapCount()) {
     let o = C_LEVEL_RECT + li * 4u;
     let w = psParams.levels[li].window.xy;
     let lo = w + vec2i(n) - vec2i(i32(atomicLoad(&counters[o])), i32(atomicLoad(&counters[o + 1u])));
@@ -463,7 +566,7 @@ fn cullClusters(@builtin(global_invocation_id) gid: vec3u, @builtin(local_invoca
   let b = clusterBox(cl, psInstance(ci.y));
   let isAlpha = cl.alphaLayer != PS_NONE;
   let limits = cullLimits;
-  for (var level = 0u; level < psParams.grid.x; level++) {
+  for (var level = 0u; level < psMapCount(); level++) {
     let live = renderedRects[level];
     if (live.x > live.z) { continue; }
     let full = boxPageRect(b, psParams.levels[level], n);
@@ -516,7 +619,7 @@ fn cullDynamicClusters(@builtin(global_invocation_id) gid: vec3u) {
   let b = clusterBox(cl, m);
   let isAlpha = cl.alphaLayer != PS_NONE;
   let n = i32(psParams.grid.y);
-  for (var level = 0u; level < psParams.grid.x; level++) {
+  for (var level = 0u; level < psMapCount(); level++) {
     let rect = boxPageRect(b, psParams.levels[level], n);
     for (var y = rect.y; y <= rect.w; y++) {
       for (var x = rect.x; x <= rect.z; x++) {
@@ -611,6 +714,17 @@ fn markPages(@builtin(global_invocation_id) gid: vec3u) {
       if (page.x < lv.scene.x - 1 || page.y < lv.scene.y - 1 || page.x > lv.scene.z + 1 || page.y > lv.scene.w + 1) { return; }
       let slot = psSlotIndex(level, page.x, page.y, u32(n));
       if (psRequests[slot] == 0u) { psRequests[slot] = 1u; }
+      // The level's staging map (a prebuild in the next basis, or the old map
+      // kept for a blend) is requested by the same surfaces.
+      if (lv.window.z > 0) {
+        let m = u32(lv.window.z - 1);
+        let sv = psParams.levels[m];
+        let sp = vec2i(floor(vec2f(dot(pos, sv.right.xyz), dot(pos, sv.up.xyz)) * sv.up.w));
+        if (psInWindow(sv, sp, n) && sp.x >= sv.scene.x - 1 && sp.y >= sv.scene.y - 1 && sp.x <= sv.scene.z + 1 && sp.y <= sv.scene.w + 1) {
+          let ss = psSlotIndex(m, sp.x, sp.y, u32(n));
+          if (psRequests[ss] == 0u) { psRequests[ss] = 1u; }
+        }
+      }
       return;
     }
   }

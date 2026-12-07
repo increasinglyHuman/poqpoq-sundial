@@ -460,6 +460,15 @@ lookup at each) and the casters expanded to world space.
 `VIEW=village PASS=low node scripts/capture.mjs` writes it to disk; nothing
 leaves the machine.
 
+Prebuilt light bases for Ephemeris E1 (off by default): `?prebuild=N&blend=M`
+with a sweep renders each level's next basis into a staging page table over the
+N frames before its predicted sun crossing, swaps the tables on the GPU at the
+crossing (that frame's one refresh), and with M blends the receivers from the
+old map over M frames. `?prebuildSlots=1` (one staging map, coarsest armed
+level first) or `level` (one per level); `?prebuildMin=2` is the finest level
+that prebuilds. `E1=1 node scripts/bench.mjs` runs the pre-registered grid;
+`MODES=tod-r144+pb8b8,...` picks cells.
+
 ## Credits
 
 Designed and directed by Allen Partridge ([p0qp0q](https://poqpoq.com)) for

@@ -6,6 +6,19 @@ may change the API.
 
 ## Unreleased
 
+### Core (prebuild, off by default)
+
+- `prebuildSlots` (option), `Tuning.prebuildFrames` / `blendFrames` / `prebuildMin`, `FrameInput.sunAhead`:
+  render a level's next light basis into a staging page table over the frames before its sun crossing,
+  swap it in at the crossing, and optionally blend from the old map (Ephemeris E1). Without
+  `prebuildSlots` there are no staging maps. `SundialBabylon.sunAhead` feeds the sun's known path.
+- The trace records staged pages and per-level prebuild, swap, blend and fallback bitmasks.
+
+### Lab
+
+- `?prebuild=N&blend=M&prebuildSlots=1|level&prebuildMin=2`, fed by the sweep. `scripts/bench.mjs`: E1
+  configs (`MODES=tod-r144+pb8b8`, `E1=1` for the grid) and per-level refresh p99, prebuilt vs not.
+
 ### Core (capture, read-only)
 
 - `basisFor`, `predictRefresh`, `levelState`, `readPageTable`, `readPages`, `evaluateReceivers` (the

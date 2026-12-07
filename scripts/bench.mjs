@@ -22,7 +22,7 @@ const extra = process.argv[2] ?? "";
 const port = process.env.PORT ?? 5188;
 // PAGE=/three.html targets the three.js lab; default "/" is the Babylon lab.
 const pagePath = process.env.PAGE || "/";
-const SWEEP = !!process.env.SWEEP;
+const SWEEP = !!process.env.SWEEP || !!process.env.E1 || (process.env.MODES ?? "").includes("+");
 const PROFILE = !!process.env.PROFILE;
 const sampleMs = Number(process.argv[3] ?? (SWEEP ? 60000 : 3000));
 const rounds = Number(process.env.ROUNDS ?? 3);
@@ -53,7 +53,25 @@ const SWEEP_MODES = {
   "tod-r144": "sweep=tod&rate=0.6",
 };
 const B0_MODES = ["static", "static-low", "az-fast", "el-slow", "el-fast", "tod-slow", "tod-fast"];
-const modes = (process.env.MODES ?? (SWEEP ? B0_MODES.join(",") : "off,csm&tier=medium,csm&tier=high,sundial")).split(",");
+// Ephemeris E1 (?prebuild=): a mode "<sweep mode>+<config>" adds a config's
+// query, e.g. MODES=tod-r144+pb8b8. E1=1 alone runs the pre-registered grid:
+// static, tod-r24, tod-r144 x pb0, pb8, pb8b8.
+const E1_CONFIGS = {
+  pb0: "prebuild=0",
+  pb8: "prebuild=8",
+  pb8b8: "prebuild=8&blend=8",
+  // The forest real-time cell (L1's spike) and the per-level-slot variant.
+  pb8min1: "prebuild=8&prebuildMin=1",
+  lvl8b8: "prebuild=8&blend=8&prebuildSlots=level&prebuildMin=0",
+  // The same coverage without the blend: lvl8 vs lvl8b8 isolates the blend.
+  lvl8: "prebuild=8&prebuildSlots=level&prebuildMin=0",
+};
+const E1_MODES = ["static", "tod-r24", "tod-r144"].flatMap((m) => ["pb0", "pb8", "pb8b8"].map((c) => `${m}+${c}`));
+const modeQuery = (m) => {
+  const [sweep, config] = m.split("+");
+  return [SWEEP_MODES[sweep] ?? sweep, config ? (E1_CONFIGS[config] ?? config) : null].filter(Boolean).join("&");
+};
+const modes = (process.env.MODES ?? (process.env.E1 ? E1_MODES.join(",") : SWEEP ? B0_MODES.join(",") : "off,csm&tier=medium,csm&tier=high,sundial")).split(",");
 
 const browser = await chromium.launch({
   executablePath: exe,
@@ -110,7 +128,7 @@ console.log("adapter:", adapter, errors.length ? `\nerrors: ${[...new Set(errors
 await browser.close();
 
 async function sweepBench() {
-  const sweepQuery = (m) => `mode=sundial&${SWEEP_MODES[m] ?? m}&sweepWait=1&profile=${PROFILE ? 1 : 0}&animate=0&${extra}`;
+  const sweepQuery = (m) => `mode=sundial&${modeQuery(m)}&sweepWait=1&profile=${PROFILE ? 1 : 0}&animate=0&${extra}`;
   for (const m of modes) await load(`${sweepQuery(m)}&${views[0][1]}`, 1500);
   const meta = await environment();
   console.log(`SWEEP${PROFILE ? " (PROFILE: GPU upper bounds; frame times not comparable)" : ""}: ${rounds} interleaved rounds x ${sampleMs} ms, lag ${LAG}`);
@@ -155,14 +173,27 @@ async function sweepBench() {
       console.log(`${name.padEnd(9)} ${m.padEnd(9)} ${o.map((d) => (d.n ? `${d.p99.toFixed(3)}/${d.max.toFixed(3)}` : "—")).join("  ")}`);
     }
   }
-  const out = process.env.OUT ?? join("bench-out", `B0-${PROFILE ? "profile-" : ""}${new Date().toISOString().replace(/[:.]/g, "-")}`);
+  const e1 = modes.some((m) => m.includes("+"));
+  if (e1) {
+    console.log(`
+E1 prebuild: refresh-frame ${"p99"} per level L0..L${results[views[0][0]][modes[0]].pooled.bandDeg.length - 1}, prebuilt swaps / old way (n), pooled`);
+    for (const [name] of views) {
+      for (const m of modes) {
+        const pb = results[name][m].pooled.prebuild;
+        if (!pb) continue;
+        const cell = (d) => (d.n ? `${d.p99.toFixed(2)}(${d.n})` : "—");
+        console.log(`${name.padEnd(9)} ${m.padEnd(16)} ${pb.refreshPerLevel.map((x) => `${cell(x.prebuilt)}/${cell(x.oldWay)}`).join("  ")}  | staging frames p99 ${cell(pb.stagingFrames)}  fallbacks ${pb.fallbacks}`);
+      }
+    }
+  }
+  const out = process.env.OUT ?? join("bench-out", `${e1 ? "E1" : "B0"}-${PROFILE ? "profile-" : ""}${new Date().toISOString().replace(/[:.]/g, "-")}`);
   mkdirSync(out, { recursive: true });
   const summary = {
-    experiment: "ephemeris B0: Sundial baseline under a sun sweep",
+    experiment: e1 ? "ephemeris E1: prebuilt next light basis (?prebuild=N&blend=M)" : "ephemeris B0: Sundial baseline under a sun sweep",
     kind: PROFILE ? "profile (GPU pass ms are upper bounds; frame times NOT comparable to timed runs)" : "timed",
     ...meta,
     rounds, sampleMs, lag: LAG, extraQuery: extra, views: Object.fromEntries(views),
-    modes: Object.fromEntries(modes.map((m) => [m, SWEEP_MODES[m] ?? m])),
+    modes: Object.fromEntries(modes.map((m) => [m, modeQuery(m)])),
     errors: [...new Set(errors)],
     results,
   };

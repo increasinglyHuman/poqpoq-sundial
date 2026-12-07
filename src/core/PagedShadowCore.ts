@@ -12,6 +12,7 @@ import {
   C_RENDER,
   C_REQUESTED,
   C_RESIDENT,
+  C_STAGED,
   COUNTER_COUNT,
   COUNTER_WORDS,
   kernelsWGSL,
@@ -22,7 +23,7 @@ import {
 import { minMaxWGSL } from "./minmax";
 import { writeSkinRows } from "./skin";
 import { rasterWGSL } from "./raster";
-import { COMMON_WGSL, LEVELS_WORD, MAX_LEVELS, MAX_REGIONS, MINMAX_TILE, PARAMS_BYTES, PARAMS_HEADER_BYTES, RECEIVER_WGSL, SHADE_WORD } from "./wgsl";
+import { COMMON_WGSL, LEVELS_WORD, MAX_LEVELS, MAX_MAPS, MAX_REGIONS, MINMAX_TILE, PARAMS_BYTES, PARAMS_HEADER_BYTES, RECEIVER_WGSL, SHADE_WORD } from "./wgsl";
 
 // Sundial: a paged, cached shadow clipmap for one directional light.
 //
@@ -86,6 +87,16 @@ export interface PagedShadowOptions {
    * is what runs on a device created without that feature.
    */
   clipDistances?: boolean;
+  /**
+   * Prebuild staging maps (Ephemeris E1; default 0, none): 1 shares one
+   * staging map between the levels (coarsest armed level first), `levels`
+   * gives each level its own. A staging map is a second page table for a
+   * level, rendered over the frames before the level's sun crossing in the
+   * basis it will have then (Tuning.prebuildFrames, FrameInput.sunAhead) and
+   * swapped in at the crossing, optionally blended from the old map
+   * (Tuning.blendFrames). Costs table slots only: its pages come from the pool.
+   */
+  prebuildSlots?: number;
 }
 
 export interface FrameInput {
@@ -100,6 +111,11 @@ export interface FrameInput {
    * from it. Without it only the always-resident coarsest level is available.
    */
   depth?: DepthInput;
+  /**
+   * The light direction `frames` frames from now (the sun's known path), for
+   * the prebuild (PagedShadowOptions.prebuildSlots). Without it nothing prebuilds.
+   */
+  sunAhead?: (frames: number) => Vec3;
 }
 
 /** A camera depth buffer to request pages from. */
@@ -139,6 +155,20 @@ export interface Tuning {
    * page so the atlas is complete again. For A/B measurement.
    */
   minMaxEarlyOut: boolean;
+  /**
+   * Prebuild (needs PagedShadowOptions.prebuildSlots and FrameInput.sunAhead):
+   * render a level's next-basis map over up to this many frames before its
+   * crossing (0 = off). Per level it is capped at the frames between crossings - 1.
+   */
+  prebuildFrames: number;
+  /**
+   * After a prebuilt swap, keep the old map this many frames and blend the
+   * receivers' result from it to the new one (0 = instant swap). Per level it
+   * is capped so the blend ends before the level's next prebuild.
+   */
+  blendFrames: number;
+  /** Finest level that prebuilds; finer ones refresh as without the prebuild. */
+  prebuildMin: number;
 }
 
 export interface Stats {
@@ -209,6 +239,32 @@ export interface FrameTrace {
   deferred: Uint32Array;
   /** Static cache: pages re-composed for dynamic casters (within dynamicBudget). */
   dynamicPages: Uint32Array;
+  /** Prebuild: staging pages rendered this frame (part of `rendered`). */
+  staged: Uint32Array;
+  /** Prebuild, bit L = level L: being prebuilt, swapped in this frame, blending from its old map. */
+  prebuildLevels: Uint16Array;
+  swapLevels: Uint16Array;
+  blendLevels: Uint16Array;
+  /** Prebuild: levels whose prebuilt map was dropped this frame (the refresh went the old way). */
+  prebuildFallback: Uint16Array;
+  /** Prebuild: the blend frame f (0 at the swap) of the coarsest blending level, or -1. */
+  blendFrame: Int8Array;
+}
+
+/** A prebuild staging map's state (see PagedShadowOptions.prebuildSlots). */
+interface Stage {
+  /** Live level this map belongs to, or -1 (idle). */
+  owner: number;
+  phase: "idle" | "prebuild" | "blend";
+  /** Prebuild: the light direction at the predicted crossing, and that frame. */
+  target: Vec3;
+  cross: number;
+  /** Blend: frames since the swap, and frames to blend over (this level's cap). */
+  blendF: number;
+  blendM: number;
+  /** This frame only: swap with this live level (-1 none), free every page. */
+  swapWith: number;
+  release: boolean;
 }
 
 export interface InstanceGroup {
@@ -238,6 +294,8 @@ const normalize = (a: Vec3): Vec3 => {
   const l = Math.hypot(a[0], a[1], a[2]) || 1;
   return [a[0] / l, a[1] / l, a[2] / l];
 };
+/** Degrees between two unit vectors. */
+const angleDeg = (a: Vec3, b: Vec3) => (Math.acos(Math.min(1, Math.max(-1, dot(a, b)))) * 180) / Math.PI;
 
 // GPUBufferUsage values from the WebGPU spec, as literals: reading the
 // GPUBufferUsage global at module load would throw in any browser without
@@ -289,6 +347,9 @@ export class PagedShadowCore {
     dynamicBudget: 64,
     darkness: 0,
     minMaxEarlyOut: true,
+    prebuildFrames: 0,
+    blendFrames: 0,
+    prebuildMin: 2,
   };
 
   /** Resources receivers bind (params, page table, pool). */
@@ -369,7 +430,7 @@ export class PagedShadowCore {
   private readonly markBlock = new Float32Array(20);
   private readonly levels: LevelState[] = [];
   /** Each level's window origin (absolute page coords) as last written to params. */
-  private readonly windowOrigin = new Int32Array(2 * MAX_LEVELS);
+  private readonly windowOrigin = new Int32Array(2 * MAX_MAPS);
   /** CPU copies of each alpha layer's uploaded mips (alpha only), for captures. */
   private readonly alphaCopies: ({ cutoff: number; mips: Uint8Array[] } | undefined)[] = [];
   private evaluatePipeline: GPUComputePipeline | null = null;
@@ -510,7 +571,19 @@ export class PagedShadowCore {
     level: Int8Array;
     drift: Float32Array;
     backlog: Uint8Array;
+    prebuild: Uint16Array;
+    swap: Uint16Array;
+    blend: Uint16Array;
+    fallback: Uint16Array;
+    blendFrame: Int8Array;
   } | null = null;
+  /** Prebuild staging maps (map levelCount + k), and this frame's events for the trace. */
+  readonly stagingCount: number;
+  /** Live levels plus staging maps. */
+  readonly mapCount: number;
+  private readonly stages: Stage[] = [];
+  private frameSwaps = 0;
+  private frameFallbacks = 0;
 
   constructor(device: GPUDevice, options: PagedShadowOptions) {
     this.device = device;
@@ -518,6 +591,11 @@ export class PagedShadowCore {
     this.sceneMax = options.sceneMax;
     this.fitDepth();
     this.levelCount = Math.min(MAX_LEVELS, options.levels ?? 7);
+    this.stagingCount = Math.max(0, Math.min(Math.floor(options.prebuildSlots ?? 0), this.levelCount, MAX_MAPS - this.levelCount));
+    this.mapCount = this.levelCount + this.stagingCount;
+    for (let k = 0; k < this.stagingCount; k++) {
+      this.stages.push({ owner: -1, phase: "idle", target: [0, -1, 0], cross: 0, blendF: 0, blendM: 0, swapWith: -1, release: false });
+    }
     this.pagesPerSide = options.pagesPerSide ?? 16;
     this.pageSize = options.pageSize ?? 128;
     this.poolSize = options.poolSize ?? 4096;
@@ -530,7 +608,7 @@ export class PagedShadowCore {
     this.dynamicBudgetMax = this.staticCache ? 1024 : 0;
     this.tuning.renderBudget = options.renderBudget ?? this.tuning.renderBudget;
     this.tuning.dynamicBudget = options.dynamicBudget ?? this.tuning.dynamicBudget;
-    this.slots = this.levelCount * this.pagesPerSide * this.pagesPerSide;
+    this.slots = this.mapCount * this.pagesPerSide * this.pagesPerSide;
     this.work = workLayout(this.slots, this.pageCount, this.renderBudgetMax + this.dynamicBudgetMax);
     this.useClipDistances = device.features.has("clip-distances") && options.clipDistances !== false;
     this.hasTimestamps = device.features.has("timestamp-query");
@@ -620,7 +698,7 @@ export class PagedShadowCore {
       });
     }
 
-    for (let l = 0; l < this.levelCount; l++) {
+    for (let l = 0; l < this.mapCount; l++) {
       this.levels.push({ dir: [0, -1, 0], right: [1, 0, 0], up: [0, 0, 1], zMin: 0, zRange: 1, invalidate: true });
     }
     this.createPipelines();
@@ -1264,7 +1342,9 @@ export class PagedShadowCore {
     if (minMax && !this.minMaxLive) this.invalidateAll();
     this.minMaxLive = minMax;
     const lightDir = normalize(input.lightDir);
+    this.beginPrebuildFrame();
     this.refreshLevels(lightDir);
+    this.armPrebuild(lightDir, input.sunAhead);
     this.uploadDirtyInstances();
     const regionCount = this.writeParams(input);
     const depth = input.depth ? this.bindDepth(input.depth.texture) : null;
@@ -1296,29 +1376,47 @@ export class PagedShadowCore {
     // which cannot be indirect while it is bound writable (see WorkLayout.dispatch).
     const cp = enc.beginComputePass({ label: "ps.paging", timestampWrites: timed?.[1] });
     cp.setBindGroup(0, this.computeGroup);
+    const perLevel = this.pagesPerSide * this.pagesPerSide;
+    const stagingSlots = this.stagingCount * perLevel;
+    if (this.stages.some((st) => st.swapWith >= 0)) {
+      cp.setPipeline(k.swapMaps);
+      cp.dispatchWorkgroups(wg(stagingSlots));
+      cp.setPipeline(k.swapOwners);
+      cp.dispatchWorkgroups(wg(this.pageCount));
+    }
+    if (this.stages.some((st) => st.release)) {
+      cp.setPipeline(k.releaseMaps);
+      cp.dispatchWorkgroups(wg(stagingSlots));
+    }
     cp.setPipeline(k.updateSlots);
     cp.dispatchWorkgroups(wg(this.slots));
     // Stale before invalid: a page both touch needs the full render (K2d).
     const dynamicRegionCount = this.frameDynamicRegions;
     if (dynamicRegionCount > 0) {
       cp.setPipeline(k.markDynamicRegions);
-      cp.dispatchWorkgroups(wg(dynamicRegionCount * this.levelCount));
+      cp.dispatchWorkgroups(wg(dynamicRegionCount * this.mapCount));
     }
     if (regionCount > 0) {
       cp.setPipeline(k.invalidateRegions);
-      cp.dispatchWorkgroups(wg(regionCount * this.levelCount));
+      cp.dispatchWorkgroups(wg(regionCount * this.mapCount));
     }
     cp.setPipeline(k.collectPhys);
     cp.dispatchWorkgroups(wg(this.pageCount));
     cp.setPipeline(k.allocate);
     cp.dispatchWorkgroups(wg(this.slots));
     // Coarsest level first (see K5): its pages never lose the budget to finer ones.
-    const perLevel = this.pagesPerSide * this.pagesPerSide;
+    const liveSlots = this.levelCount * perLevel;
+    const staging = this.stages.some((st) => st.phase !== "idle");
     cp.setPipeline(k.buildRenderListCoarse);
     cp.dispatchWorkgroups(wg(perLevel));
     if (this.levelCount > 1) {
       cp.setPipeline(k.buildRenderListFine);
-      cp.dispatchWorkgroups(wg(this.slots - perLevel));
+      cp.dispatchWorkgroups(wg(liveSlots - perLevel));
+    }
+    // Staging pages last: they never take the budget from a live page.
+    if (this.stages.some((st) => st.phase === "prebuild")) {
+      cp.setPipeline(k.buildStagingList);
+      cp.dispatchWorkgroups(wg(stagingSlots));
     }
     cp.setPipeline(k.finalizeRenderList);
     cp.dispatchWorkgroups(1);
@@ -1328,7 +1426,11 @@ export class PagedShadowCore {
       cp.dispatchWorkgroups(wg(perLevel));
       if (this.levelCount > 1) {
         cp.setPipeline(k.buildDynamicListFine);
-        cp.dispatchWorkgroups(wg(this.slots - perLevel));
+        cp.dispatchWorkgroups(wg(liveSlots - perLevel));
+      }
+      if (staging) {
+        cp.setPipeline(k.buildDynamicListStaging);
+        cp.dispatchWorkgroups(wg(stagingSlots));
       }
       cp.setPipeline(k.finalizeDynamicList);
       cp.dispatchWorkgroups(1);
@@ -1441,6 +1543,19 @@ export class PagedShadowCore {
       tr.level[slot] = this.refreshLevel;
       tr.drift[slot] = this.refreshDrift;
       tr.backlog[slot] = this.refreshBacklog;
+      let pre = 0, blend = 0, bf = -1, top = -1;
+      for (const st of this.stages) {
+        if (st.phase === "prebuild") pre |= 1 << st.owner;
+        if (st.phase === "blend") {
+          blend |= 1 << st.owner;
+          if (st.owner > top) { top = st.owner; bf = st.blendF; }
+        }
+      }
+      tr.prebuild[slot] = pre;
+      tr.swap[slot] = this.frameSwaps;
+      tr.blend[slot] = blend;
+      tr.fallback[slot] = this.frameFallbacks;
+      tr.blendFrame[slot] = bf;
       tr.n++;
     }
     d.queue.submit([enc.finish()]);
@@ -1469,6 +1584,11 @@ export class PagedShadowCore {
       level: new Int8Array(cap),
       drift: new Float32Array(cap),
       backlog: new Uint8Array(cap),
+      prebuild: new Uint16Array(cap),
+      swap: new Uint16Array(cap),
+      blend: new Uint16Array(cap),
+      fallback: new Uint16Array(cap),
+      blendFrame: new Int8Array(cap),
     };
   }
 
@@ -1489,6 +1609,12 @@ export class PagedShadowCore {
       rendered: new Uint32Array(frames),
       deferred: new Uint32Array(frames),
       dynamicPages: new Uint32Array(frames),
+      staged: new Uint32Array(frames),
+      prebuildLevels: tr.prebuild.slice(0, frames),
+      swapLevels: tr.swap.slice(0, frames),
+      blendLevels: tr.blend.slice(0, frames),
+      prebuildFallback: tr.fallback.slice(0, frames),
+      blendFrame: tr.blendFrame.slice(0, frames),
     };
     try {
       await tr.gpu.mapAsync(GPUMapMode.READ);
@@ -1504,6 +1630,7 @@ export class PagedShadowCore {
         out.rendered[i] = Math.min(c[o + C_RENDER], this.tuning.renderBudget);
         out.deferred[i] = c[o + C_DEFERRED];
         out.dynamicPages[i] = Math.min(c[o + C_DYN_PAGES], this.tuning.dynamicBudget);
+        out.staged[i] = c[o + C_STAGED];
       }
       tr.gpu.unmap();
     } finally {
@@ -1563,6 +1690,8 @@ export class PagedShadowCore {
       const lv = this.levels[l];
       if (lv.invalidate) {
         this.setLevelBasis(l, dir);
+        // Everything is re-rendered in the sun's basis: a prebuild for it is moot.
+        this.dropPrebuild(l);
         continue;
       }
       const angle = (Math.acos(Math.min(1, Math.max(-1, dot(lv.dir, dir)))) * 180) / Math.PI;
@@ -1578,10 +1707,122 @@ export class PagedShadowCore {
     this.refreshDrift = worstAngle;
     this.refreshBacklog = Math.max(0, past - 1);
     if (worst >= 0) {
-      this.setLevelBasis(worst, dir);
-      this.levels[worst].invalidate = true;
+      // The level's prebuilt map, if its basis is still close to the sun, is
+      // swapped in instead of re-rendering: the swap is this frame's refresh.
+      const st = this.stages.find((x) => x.phase === "prebuild" && x.owner === worst);
+      if (st && angleDeg(st.target, dir) <= this.tuning.bandDegrees * 2 ** worst) {
+        this.swapPrebuilt(worst, st);
+      } else {
+        this.dropPrebuild(worst);
+        this.setLevelBasis(worst, dir);
+        this.levels[worst].invalidate = true;
+      }
       this.stats.levelRefreshes++;
       this.stats.lastRefreshedLevel = worst;
+    }
+  }
+
+  // ---- prebuild (Ephemeris E1; see PagedShadowOptions.prebuildSlots) -------------
+
+  /** Clear last frame's one-frame flags, advance the blends, drop stale prebuilds. */
+  private beginPrebuildFrame(): void {
+    this.frameSwaps = 0;
+    this.frameFallbacks = 0;
+    const late = Math.floor(this.tuning.prebuildFrames) + 2;
+    for (const st of this.stages) {
+      st.swapWith = -1;
+      st.release = false;
+      if (st.phase === "blend" && ++st.blendF >= st.blendM) this.freeStage(st);
+      // The crossing it was built for has not come (the sun slowed, stopped or
+      // turned): free the map rather than hold it from the other levels.
+      if (st.phase === "prebuild" && this.frame > st.cross + late) {
+        this.frameFallbacks |= 1 << st.owner;
+        this.freeStage(st);
+      }
+    }
+  }
+
+  private freeStage(st: Stage): void {
+    st.phase = "idle";
+    st.owner = -1;
+    st.release = true;
+  }
+
+  /**
+   * Level `level` is re-rendered the old way: its prebuild (if any) is
+   * abandoned, and a blend from its old map ends.
+   */
+  private dropPrebuild(level: number): void {
+    for (const st of this.stages) {
+      if (st.owner !== level || st.phase === "idle") continue;
+      if (st.phase === "prebuild") this.frameFallbacks |= 1 << level;
+      this.freeStage(st);
+    }
+  }
+
+  /** Swap level `level` with its prebuilt staging map (bases here, tables on the GPU). */
+  private swapPrebuilt(level: number, st: Stage): void {
+    const a = this.levels[level];
+    const b = this.levels[this.levelCount + this.stages.indexOf(st)];
+    [a.dir, b.dir] = [b.dir, a.dir];
+    [a.right, b.right] = [b.right, a.right];
+    [a.up, b.up] = [b.up, a.up];
+    [a.zMin, b.zMin] = [b.zMin, a.zMin];
+    [a.zRange, b.zRange] = [b.zRange, a.zRange];
+    st.swapWith = level;
+    this.frameSwaps |= 1 << level;
+    if (st.blendM > 0) {
+      // The old map stays in the staging map and fades out over blendM frames.
+      st.phase = "blend";
+      st.blendF = 0;
+    } else {
+      this.freeStage(st);
+    }
+  }
+
+  /**
+   * Arm the next prebuilds: a level whose sun crossing is at most its N + 2
+   * frames away gets a staging map, rendered in the basis it will have at the
+   * crossing. Coarsest level first; with one shared map, one level at a time.
+   */
+  private armPrebuild(dir: Vec3, sunAhead: FrameInput["sunAhead"]): void {
+    const N = Math.floor(this.tuning.prebuildFrames);
+    if (!this.stagingCount || N <= 0 || !sunAhead) return;
+    const rate = angleDeg(dir, normalize(sunAhead(1)));
+    if (!(rate > 0)) return;
+    const perLevel = this.stagingCount >= this.levelCount;
+    for (let l = this.levelCount - 1; l >= Math.max(0, this.tuning.prebuildMin); l--) {
+      const lv = this.levels[l];
+      if (lv.invalidate || this.stages.some((x) => x.phase === "prebuild" && x.owner === l)) continue;
+      const band = this.tuning.bandDegrees * 2 ** l;
+      // Frames between crossings: the prebuild and the blend both fit in it.
+      const interval = Math.floor(band / rate);
+      const n = Math.min(N, interval - 1);
+      if (n < 1) continue;
+      let kc = 0;
+      for (let k = 1; k <= n + 2; k++) {
+        if (angleDeg(lv.dir, normalize(sunAhead(k))) >= band) {
+          kc = k;
+          break;
+        }
+      }
+      if (!kc) continue;
+      const st = perLevel ? this.stages[l] : this.stages[0];
+      // One shared map: busy until its blend ends. Per level: the prebuild wins over its own blend.
+      if (st.phase === "prebuild" || (st.phase === "blend" && !perLevel)) {
+        if (perLevel) continue;
+        break;
+      }
+      const m = this.levelCount + this.stages.indexOf(st);
+      st.owner = l;
+      st.phase = "prebuild";
+      st.target = normalize(sunAhead(kc));
+      st.cross = this.frame + kc;
+      st.blendF = 0;
+      st.blendM = Math.max(0, Math.min(Math.floor(this.tuning.blendFrames), interval - 1 - n));
+      st.release = true;
+      this.setLevelBasis(m, st.target);
+      if (!perLevel) break;
     }
   }
 
@@ -1873,14 +2114,16 @@ ${RECEIVER_WGSL}
       f[36] = 0; f[37] = 0; f[38] = this.markStride; f[39] = 0;
     }
     f[SHADE_WORD] = Math.min(1, Math.max(0, t.darkness)); f[SHADE_WORD + 1] = this.minMaxLive ? 1 : 0;
-    f[SHADE_WORD + 2] = this.markRotate && this.markStride > 1 ? 1 : 0; f[SHADE_WORD + 3] = 0;
+    f[SHADE_WORD + 2] = this.markRotate && this.markStride > 1 ? 1 : 0; f[SHADE_WORD + 3] = this.stagingCount;
 
     const lo = this.sceneMin;
     const hi = this.sceneMax;
     const half = this.pagesPerSide / 2;
-    for (let l = 0; l < this.levelCount; l++) {
+    for (let l = 0; l < this.mapCount; l++) {
       const lv = this.levels[l];
-      const pageWorld = this.finestPageWorldSize * 2 ** l;
+      // A staging map has its owner level's page size (an idle one, level 0's: unused).
+      const st = l >= this.levelCount ? this.stages[l - this.levelCount] : null;
+      const pageWorld = this.finestPageWorldSize * 2 ** (st ? Math.max(0, st.owner) : l);
       const base = LEVELS_WORD + l * 28;
       const r = lv.right;
       const up = lv.up;
@@ -1891,7 +2134,7 @@ ${RECEIVER_WGSL}
       f[base + 12] = lv.zMin; f[base + 13] = 1 / lv.zRange; f[base + 14] = lv.zRange; f[base + 15] = 0;
       const cx = Math.floor(dot(eye, r) / pageWorld);
       const cy = Math.floor(dot(eye, up) / pageWorld);
-      i[base + 16] = cx - half; i[base + 17] = cy - half; i[base + 18] = 0; i[base + 19] = 0;
+      i[base + 16] = cx - half; i[base + 17] = cy - half; i[base + 18] = st && st.owner >= 0 ? st.owner + 1 : 0; i[base + 19] = 0;
       this.windowOrigin[l * 2] = cx - half;
       this.windowOrigin[l * 2 + 1] = cy - half;
       // The scene box's page rect: its 8 corners projected on the level's basis.
@@ -1907,7 +2150,22 @@ ${RECEIVER_WGSL}
       }
       i[base + 20] = x0; i[base + 21] = y0; i[base + 22] = x1; i[base + 23] = y1;
       u[base + 24] = lv.invalidate ? 1 : 0; u[base + 25] = 0; u[base + 26] = 0; u[base + 27] = 0;
+      if (st) {
+        u[base + 25] = st.swapWith + 1;
+        u[base + 26] = Math.max(1, st.cross - this.frame);
+        // Requests marked last frame (markInto) were marked in the old bases: swap them with the tables.
+        // On release, last frame's requests (markInto) are stale; this frame's (input.depth) are the new map's.
+        u[base + 27] = (st.release ? (input.depth ? 1 : 5) : 0) | (st.swapWith >= 0 && !input.depth ? 2 : 0);
+      }
       lv.invalidate = false;
+    }
+    // Each live level's companion (its staging map) and blend weight.
+    for (let k = 0; k < this.stagingCount; k++) {
+      const st = this.stages[k];
+      if (st.owner < 0) continue;
+      const base = LEVELS_WORD + st.owner * 28;
+      i[base + 18] = this.levelCount + k + 1;
+      if (st.phase === "blend") f[base + 15] = (st.blendF + 1) / (st.blendM + 1);
     }
     // The dynamic regions follow the static ones. Their count, the dynamic
     // budget and the first dynamic cluster instance ride in levels[0].flags.yzw
@@ -2122,10 +2380,11 @@ ${RECEIVER_WGSL}
     const kernelModule = d.createShaderModule({ label: "ps.kernels", code: kernelsWGSL(this.work, this.maxPairs) });
     const computePL = d.createPipelineLayout({ bindGroupLayouts: [this.computeLayout] });
     for (const entryPoint of [
+      "swapMaps", "swapOwners", "releaseMaps", "buildStagingList",
       "updateSlots", "invalidateRegions", "collectPhys", "allocate",
       "buildRenderListCoarse", "buildRenderListFine", "finalizeRenderList", "cullClusters", "finalizeDraws",
       ...(this.staticCache
-        ? ["markDynamicRegions", "buildDynamicListCoarse", "buildDynamicListFine", "finalizeDynamicList", "cullDynamicClusters"]
+        ? ["markDynamicRegions", "buildDynamicListCoarse", "buildDynamicListFine", "buildDynamicListStaging", "finalizeDynamicList", "cullDynamicClusters"]
         : []),
     ]) {
       this.kernels[entryPoint] = d.createComputePipeline({
