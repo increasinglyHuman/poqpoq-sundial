@@ -2154,7 +2154,8 @@ ${RECEIVER_WGSL}
         u[base + 25] = st.swapWith + 1;
         u[base + 26] = Math.max(1, st.cross - this.frame);
         // Requests marked last frame (markInto) were marked in the old bases: swap them with the tables.
-        u[base + 27] = (st.release ? 1 : 0) | (st.swapWith >= 0 && !input.depth ? 2 : 0);
+        // On release, last frame's requests (markInto) are stale; this frame's (input.depth) are the new map's.
+        u[base + 27] = (st.release ? (input.depth ? 1 : 5) : 0) | (st.swapWith >= 0 && !input.depth ? 2 : 0);
       }
       lv.invalidate = false;
     }

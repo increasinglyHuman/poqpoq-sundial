@@ -262,7 +262,10 @@ fn releaseMaps(@builtin(global_invocation_id) gid: vec3u) {
   let e = psPageTable[idx];
   if ((e.x & PS_MAPPED) != 0u) { work[W_PHYS_OWNER + (e.x & PS_PHYS_MASK)] = 0u; }
   psPageTable[idx] = vec2u(0u, 0u);
-  psRequests[idx] = 0u;
+  // Requests marked last frame (markInto) were for the map being released;
+  // marked this frame (FrameInput.depth, before this pass) they are already
+  // the newly armed map's, and are kept.
+  if ((psParams.levels[m].flags.w & 4u) != 0u) { psRequests[idx] = 0u; }
 }
 
 // K1: retag scrolled slots, apply level invalidation, gather requests.

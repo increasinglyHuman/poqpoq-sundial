@@ -48,7 +48,8 @@ struct PsLevel {
   scene: vec4i,   // xy..zw = page rect covered by the scene bounds
   flags: vec4u,   // x = invalidate every page of this level this frame
                   // staging maps only: y = swap with live level y - 1 this frame (0 = no swap),
-                  // z = frames left to prebuild in, w = bits: 1 release every page, 2 swap requests too
+                  // z = frames left to prebuild in, w = bits: 1 release every page, 2 swap requests too,
+                  //   4 clear its requests on release (they were marked last frame)
 };
 
 struct PsParams {
