@@ -53,7 +53,6 @@ export class CaptureRun {
   private readonly levels: number[];
   private readonly cap: number;
   private readonly pagesMode: "all" | "projected";
-  private readonly stride: number[] = [];
   private readonly seen: number[] = [];
   private readonly taken: number[] = [];
   private readonly counted: string[] = [];
@@ -84,8 +83,6 @@ export class CaptureRun {
     const span = (o.elMax ?? 45) - (o.elMin ?? 5);
     this.endT = span / o.degPerSec; // one ascent, elMin -> elMax
     for (const l of this.levels) {
-      const expected = span / (h.core.tuning.bandDegrees * 2 ** l);
-      this.stride[l] = Math.max(1, Math.floor(expected / this.cap));
       this.seen[l] = 0;
       this.taken[l] = 0;
     }
@@ -96,6 +93,12 @@ export class CaptureRun {
   private receiverStride: number;
 
   // ---- frame hooks ------------------------------------------------------------
+
+  private targetEl(k: number): number {
+    const o = this.h.sweep.opts;
+    const lo = o.elMin ?? 5;
+    return lo + ((k + 0.5) * ((o.elMax ?? 45) - lo)) / this.cap;
+  }
 
   /** Before the sweep steps (and before Sundial updates) this frame. */
   beforeStep(): void {
@@ -126,7 +129,10 @@ export class CaptureRun {
         const key = lv.dir.join(",");
         if (!crossed || this.counted[c] === key) continue;
         this.counted[c] = key; // one count per crossing: its basis changes when it refreshes
-        if (l < 0 && this.taken[c] < this.cap && this.seen[c]++ % this.stride[c] === 0) l = c;
+        this.seen[c]++;
+        // Spread each level's captures over the pass: the k-th takes the first
+        // crossing at or past its target elevation (a skipped one retries).
+        if (l < 0 && this.taken[c] < this.cap && next.el >= this.targetEl(this.taken[c])) l = c;
       }
       if (l >= 0) {
         sw.running = false;
@@ -507,7 +513,7 @@ fn world(px: vec2i) -> vec4f {
       receivers: { count: this.nReceivers, grid: this.receiverGrid },
       casters: this.casterInfo,
       mask: this.maskInfo,
-      capture: { levels: this.levels, cap: this.cap, stride: this.stride, pages: this.pagesMode, refresh_mismatches: this.refreshMismatch, log: this.log },
+      capture: { levels: this.levels, cap: this.cap, crossings: this.seen, target_el: Array.from({ length: this.cap }, (_, k) => this.targetEl(k)), pages: this.pagesMode, refresh_mismatches: this.refreshMismatch, log: this.log },
       files: this.files,
       captures: this.captures,
     };
