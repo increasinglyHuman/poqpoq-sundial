@@ -373,6 +373,7 @@ export class PagedShadowCore {
   /** CPU copies of each alpha layer's uploaded mips (alpha only), for captures. */
   private readonly alphaCopies: ({ cutoff: number; mips: Uint8Array[] } | undefined)[] = [];
   private evaluatePipeline: GPUComputePipeline | null = null;
+  private pagesPipeline: GPUComputePipeline | null = null;
 
   private geometries: BuiltGeometry[] = [];
   /**
@@ -1652,25 +1653,55 @@ export class PagedShadowCore {
   async readPages(phys: ArrayLike<number>): Promise<Float32Array> {
     const n = phys.length;
     if (!n) return new Float32Array(0);
+    const d = this.device;
     const s = this.pageSize;
-    const row = this.poolSize / s;
-    const bytes = s * s * 4;
-    const staging = this.device.createBuffer({ label: "ps.capture.pages", size: n * bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
-    const enc = this.device.createCommandEncoder({ label: "ps.capture.pages" });
-    for (let k = 0; k < n; k++) {
-      const p = phys[k];
-      enc.copyTextureToBuffer(
-        { texture: this.poolTexture, origin: [(p % row) * s, Math.floor(p / row) * s, 0], aspect: "depth-only" },
-        { buffer: staging, offset: k * bytes, bytesPerRow: s * 4, rowsPerImage: s },
-        [s, s, 1],
-      );
+    // Depth textures only copy whole: load the pages in a compute pass instead.
+    if (!this.pagesPipeline) {
+      const code = `
+@group(0) @binding(0) var pool: texture_depth_2d;
+@group(0) @binding(1) var<storage, read> phys: array<u32>;
+@group(0) @binding(2) var<storage, read_write> outD: array<f32>;
+@compute @workgroup_size(8, 8) fn copyPages(@builtin(global_invocation_id) id: vec3u) {
+  let s = ${s}u;
+  let row = ${this.poolSize / s}u;
+  if (id.x >= s || id.y >= s) { return; }
+  let p = phys[id.z];
+  let texel = vec2u((p % row) * s + id.x, (p / row) * s + id.y);
+  outD[(id.z * s + id.y) * s + id.x] = textureLoad(pool, vec2i(texel), 0);
+}`;
+      this.pagesPipeline = d.createComputePipeline({
+        label: "ps.capture.pages",
+        layout: "auto",
+        compute: { module: d.createShaderModule({ label: "ps.capture.pages", code }), entryPoint: "copyPages" },
+      });
     }
-    this.device.queue.submit([enc.finish()]);
+    const bytes = n * s * s * 4;
+    const list = d.createBuffer({ label: "ps.capture.phys", size: Math.max(16, n * 4), usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(list, 0, Uint32Array.from(phys));
+    const out = d.createBuffer({ label: "ps.capture.pages", size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const staging = d.createBuffer({ label: "ps.capture.pagesRead", size: bytes, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const group = d.createBindGroup({
+      layout: this.pagesPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: this.poolView },
+        { binding: 1, resource: { buffer: list } },
+        { binding: 2, resource: { buffer: out } },
+      ],
+    });
+    const enc = d.createCommandEncoder({ label: "ps.capture.pages" });
+    const cp = enc.beginComputePass({ label: "ps.capture.pages" });
+    cp.setPipeline(this.pagesPipeline);
+    cp.setBindGroup(0, group);
+    // z = page: at most maxComputeWorkgroupsPerDimension (65535) pages, far above the pool's.
+    cp.dispatchWorkgroups(s / 8, s / 8, n);
+    cp.end();
+    enc.copyBufferToBuffer(out, 0, staging, 0, bytes);
+    d.queue.submit([enc.finish()]);
     try {
       await staging.mapAsync(GPUMapMode.READ);
       return new Float32Array(staging.getMappedRange().slice(0));
     } finally {
-      staging.destroy();
+      for (const b of [list, out, staging]) b.destroy();
     }
   }
 
