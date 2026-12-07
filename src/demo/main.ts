@@ -15,6 +15,8 @@ import { SundialBabylon } from "../babylon/SundialBabylon";
 import { DepthPrePassAlphaTestFix } from "../babylon/DepthPrePassAlphaTestFix";
 import { buildWorld, SIM } from "./world";
 import { buildCharacters } from "./skinned";
+import { sweepFromQuery } from "./sweep";
+import { GpuFrameTimer } from "./frameTimer";
 
 type Mode = "sundial" | "csm" | "off";
 
@@ -89,6 +91,13 @@ async function main() {
     sun.direction = new Vector3(-Math.cos(el) * Math.sin(az), -Math.sin(el), -Math.cos(el) * Math.cos(az));
     sun.position = sun.direction.scale(-200);
   };
+  // ?sweep=az|el|tod (see sweep.ts): the Ephemeris B0 sun sweeps. Replaces ?speed=.
+  const sweep = sweepFromQuery(q, state.azimuth, state.elevation);
+  if (sweep) {
+    const s0 = sweep.at(0);
+    state.azimuth = s0.az;
+    state.elevation = s0.el;
+  }
   setSun();
 
   const treeCount = num("trees", 1400);
@@ -298,7 +307,9 @@ async function main() {
   const hud = document.getElementById("stats")!;
   let frameMs = 16;
   let t = startT;
+  let frameStart = 0;
   scene.onBeforeRenderObservable.add(() => {
+    frameStart = performance.now();
     const dt = engine.getDeltaTime() / 1000;
     frameMs = frameMs * 0.95 + engine.getDeltaTime() * 0.05;
     if (state.animate) t = Math.min(stopAt, t + dt);
@@ -312,7 +323,11 @@ async function main() {
       camera.position.copyFrom(walkStart.add(along));
       camera.setTarget(camera.position.add(walkDir.scale(10)).add(new Vector3(0, -2, 0)));
     }
-    state.azimuth = (state.azimuth + state.sunSpeed * dt + 360) % 360;
+    if (sweep) {
+      const s = sweep.step();
+      state.azimuth = s.az;
+      state.elevation = s.el;
+    } else state.azimuth = (state.azimuth + state.sunSpeed * dt + 360) % 360;
     setSun();
   });
   // Sundial's own observer was added in start(); movers and sun are updated first
@@ -401,8 +416,105 @@ async function main() {
     return { snapshot, frame: { median: frameMs, p95: frameMs, n: samples.frame.length }, mark: stat(samples.mark), paging: stat(samples.paging), raster: stat(samples.raster), rendered: stat(samples.rendered), dynamic: stat(samples.dynamic), renderedMean: mean(samples.rendered), dynamicMean: mean(samples.dynamic), rasterMean: mean(samples.raster), rasterMax: samples.raster.length ? Math.max(...samples.raster) : null, csmShadow: stat(samples.csm) };
   };
 
+  // Sweep benchmark (Ephemeris B0): start the sweep, record every frame for
+  // `ms`, read everything back once at the end. Per frame: the frame's start
+  // time (frameMs[i] = start[i + 1] - start[i]), the sun, and the core's trace
+  // (refreshes, backlog, page counters). With profiling on, GPU pass times
+  // are joined by the core frame they were read back from.
+  const TRACE_CAP = sweep ? 1 << 16 : 0;
+  const tr = {
+    on: false,
+    n: 0,
+    start: new Float64Array(TRACE_CAP),
+    az: new Float32Array(TRACE_CAP),
+    el: new Float32Array(TRACE_CAP),
+    coreFrame: new Uint32Array(TRACE_CAP),
+    gpu: new Map<number, [number, number, number]>(),
+    lastStats: -1,
+  };
+  if (sweep) scene.onAfterRenderObservable.add(() => {
+    if (!tr.on || tr.n >= TRACE_CAP) return;
+    const i = tr.n++;
+    tr.start[i] = frameStart;
+    tr.az[i] = state.azimuth;
+    tr.el[i] = state.elevation;
+    tr.coreFrame[i] = sundial.core.frameNumber;
+    const s = sundial.core.stats;
+    if (s.frame !== tr.lastStats && s.gpuRasterMs !== null) {
+      tr.lastStats = s.frame;
+      tr.gpu.set(s.frame, [s.gpuMarkMs ?? 0, s.gpuComputeMs ?? 0, s.gpuRasterMs]);
+    }
+  });
+  // GPU time per frame (see frameTimer.ts): bracket each traced frame with
+  // timestamps, the begin before Sundial's update (this observer runs first).
+  // Only with ?sweep=: the default demo adds no observers and no GPU objects.
+  const timer = sweep ? new GpuFrameTimer((engine as unknown as { _device: GPUDevice })._device, TRACE_CAP) : null;
+  if (timer) {
+    scene.onBeforeRenderObservable.add(() => {
+      if (tr.on && tr.n < TRACE_CAP) timer.begin(tr.n);
+    });
+    obs.makeObserverTopPriority(obs.observers[obs.observers.length - 1]);
+    engine.onEndFrameObservable.add(() => {
+      if (tr.n > 0) timer.end(tr.n - 1);
+    });
+  }
+  const sweepBench = async (ms: number) => {
+    if (!sweep || !timer) throw new Error("sweepBench needs ?sweep=");
+    tr.n = 0;
+    tr.gpu.clear();
+    tr.lastStats = -1;
+    sundial.core.startTrace(TRACE_CAP);
+    timer.start();
+    sweep.start();
+    tr.on = true;
+    await new Promise((r) => setTimeout(r, ms));
+    tr.on = false;
+    const core = await sundial.core.stopTrace();
+    const n = Math.max(0, tr.n - 1); // the last frame has no end time
+    const gpuTimes = await timer.stop(n);
+    const byFrame = new Map<number, number>();
+    if (core) for (let k = 0; k < core.frames; k++) byFrame.set(core.frame[k], k);
+    const col = <T extends ArrayLike<number>>(a: T | undefined, fill = -1) =>
+      Array.from({ length: n }, (_, i) => {
+        const k = byFrame.get(tr.coreFrame[i]);
+        return a && k !== undefined ? a[k] : fill;
+      });
+    const gpu = (j: number) => Array.from({ length: n }, (_, i) => tr.gpu.get(tr.coreFrame[i])?.[j] ?? null);
+    return {
+      kind: sweep.opts.kind,
+      degPerSec: sweep.opts.degPerSec,
+      fixedDt: sweep.opts.fixedDt,
+      durationMs: n ? tr.start[n] - tr.start[0] : 0,
+      frames: n,
+      levels: sundial.core.levelCount,
+      bandDegrees: sundial.core.tuning.bandDegrees,
+      profiling: sundial.core.profiling,
+      size: `${engine.getRenderWidth()}x${engine.getRenderHeight()}`,
+      frameMs: Array.from({ length: n }, (_, i) => tr.start[i + 1] - tr.start[i]),
+      // GPU clock (frameTimer.ts): the frame's span, and the end-to-end interval.
+      gpuSpanMs: gpuTimes?.spanMs ?? null,
+      gpuFrameMs: gpuTimes?.intervalMs ?? null,
+      sunAz: Array.from(tr.az.subarray(0, n)),
+      sunEl: Array.from(tr.el.subarray(0, n)),
+      coreFrame: Array.from(tr.coreFrame.subarray(0, n)),
+      levelRefreshed: col(core?.levelRefreshed, -2), // -2: no core record for this frame
+      refreshDrift: col(core?.refreshDrift, NaN).map((x) => (Number.isFinite(x) ? x : null)),
+      backlog: col(core?.backlog, 0),
+      requested: col(core?.requested),
+      allocated: col(core?.allocated),
+      rendered: col(core?.rendered),
+      deferred: col(core?.deferred),
+      dynamicPages: col(core?.dynamicPages),
+      gpuMarkMs: sundial.core.profiling ? gpu(0) : null,
+      gpuComputeMs: sundial.core.profiling ? gpu(1) : null,
+      gpuRasterMs: sundial.core.profiling ? gpu(2) : null,
+    };
+  };
+
   (window as unknown as Record<string, unknown>).sundial = {
     bench,
+    sweepBench,
+    sweep,
     thinMover: () => thinMover, sundial, scene, engine, state, setMode, stats: () => sundial.core.stats };
   engine.runRenderLoop(() => scene.render());
   window.addEventListener("resize", () => engine.resize());

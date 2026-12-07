@@ -441,6 +441,17 @@ Lab URL knobs: `mode=sundial|csm|off`, `tier=medium|high`, `el`, `az`,
 (receiver cost probes), `profile=0` (no GPU timestamps; the lab profiles by
 default).
 
+Sun sweeps (the Ephemeris B0 baseline; see `src/demo/sweep.ts`):
+`sweep=az|el|tod` (azimuth control, elevation 5–45°, or an equinox day at
+`lat`, default 40), `rate=static|slow|fast|<°/s>` (slow is the real day rate,
+fast crosses the daylight arc in ~60 s; every mode moves the sun at the same
+speed across the sky), `sweepDt=<s>` (fixed sweep time per frame, replays the
+same angles), `sweepWait=1` (hold the start pose until the bench starts it).
+`SWEEP=1 node scripts/bench.mjs` records every frame of each sweep (GPU frame
+time from two timestamps per frame, level refreshes, refresh backlog, page
+counters), reads it back once at the end, and writes `bench-out/`;
+`PROFILE=1` adds Sundial's pass timings (upper bounds, a separate run).
+
 ## Credits
 
 Designed and directed by Allen Partridge ([p0qp0q](https://poqpoq.com)) for

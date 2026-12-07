@@ -3,6 +3,7 @@ export { PagedShadowCore } from "./core/PagedShadowCore";
 export type {
   DepthInput,
   FrameInput,
+  FrameTrace,
   InstanceGroup,
   PagedShadowOptions,
   Stats,

@@ -185,6 +185,32 @@ export interface Stats {
   lastRefreshedLevel: number;
 }
 
+/**
+ * A per-frame record of sun refreshes and page counters, for benchmarks
+ * (startTrace / stopTrace). Arrays are oldest frame first; every array has
+ * `frames` entries. The page counters are copied on the GPU every frame into
+ * one buffer and read back once, in stopTrace, so tracing adds no per-frame
+ * readback.
+ */
+export interface FrameTrace {
+  frames: number;
+  /** The core's frame number (update() calls that ran the pipeline). */
+  frame: Uint32Array;
+  /** The level whose sun basis was refreshed this frame, or -1. */
+  levelRefreshed: Int8Array;
+  /** Degrees the refreshed level's basis had drifted from the sun when it refreshed (NaN when none). */
+  refreshDrift: Float32Array;
+  /** Levels past their band that did not get this frame's one refresh slot. */
+  backlog: Uint8Array;
+  /** Pages wanted, newly allocated, rendered (within renderBudget) and deferred by the budget. */
+  requested: Uint32Array;
+  allocated: Uint32Array;
+  rendered: Uint32Array;
+  deferred: Uint32Array;
+  /** Static cache: pages re-composed for dynamic casters (within dynamicBudget). */
+  dynamicPages: Uint32Array;
+}
+
 export interface InstanceGroup {
   readonly geometry: number;
   readonly first: number; // first instance index
@@ -466,6 +492,19 @@ export class PagedShadowCore {
   private readonly poolView: GPUTextureView;
   private frame = 0;
   private started = false;
+  /** This frame's refresh, for the trace: level (-1 none), drift in degrees, backlog. */
+  private refreshLevel = -1;
+  private refreshDrift = NaN;
+  private refreshBacklog = 0;
+  private trace: {
+    cap: number;
+    n: number;
+    gpu: GPUBuffer;
+    frame: Uint32Array;
+    level: Int8Array;
+    drift: Float32Array;
+    backlog: Uint8Array;
+  } | null = null;
 
   constructor(device: GPUDevice, options: PagedShadowOptions) {
     this.device = device;
@@ -1046,6 +1085,8 @@ export class PagedShadowCore {
     this.destroyContentBuffers(false);
     for (const b of [this.paramsBuffer, this.pageTableBuffer, this.requestBuffer, this.counterBuffer, this.workBuffer, this.pairBuffer, this.dispatchBuffer]) b.destroy();
     for (const rb of this.readbacks) rb.buffer.destroy();
+    this.trace?.gpu.destroy();
+    this.trace = null;
     this.queryResolve?.destroy();
     this.querySet?.destroy();
     this.poolTexture.destroy();
@@ -1381,8 +1422,84 @@ export class PagedShadowCore {
         enc.copyBufferToBuffer(this.queryResolve, 0, rb.buffer, COUNTER_COUNT * 4, 48);
       }
     }
+    const tr = this.trace;
+    if (tr) {
+      const slot = tr.n % tr.cap;
+      enc.copyBufferToBuffer(this.counterBuffer, 0, tr.gpu, slot * COUNTER_COUNT * 4, COUNTER_COUNT * 4);
+      tr.frame[slot] = this.frame;
+      tr.level[slot] = this.refreshLevel;
+      tr.drift[slot] = this.refreshDrift;
+      tr.backlog[slot] = this.refreshBacklog;
+      tr.n++;
+    }
     d.queue.submit([enc.finish()]);
     if (rb) this.readStats(rb, this.frame);
+  }
+
+  /** The number of frames update() has run the pipeline for. */
+  get frameNumber(): number {
+    return this.frame;
+  }
+
+  /**
+   * Start a per-frame trace (see FrameTrace) of up to `capacity` frames; past
+   * that it keeps the most recent ones. Costs one 64-byte GPU copy per frame
+   * and the buffer (capacity x 64 bytes). A trace already running is dropped.
+   */
+  startTrace(capacity = 16384): void {
+    this.trace?.gpu.destroy();
+    const cap = Math.max(1, Math.floor(capacity));
+    this.trace = {
+      cap,
+      n: 0,
+      gpu: this.device.createBuffer({ label: "ps.trace", size: cap * COUNTER_COUNT * 4, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ }),
+      frame: new Uint32Array(cap),
+      level: new Int8Array(cap),
+      drift: new Float32Array(cap),
+      backlog: new Uint8Array(cap),
+    };
+  }
+
+  /** Stop the trace and read it back (one mapAsync). Null when none was running. */
+  async stopTrace(): Promise<FrameTrace | null> {
+    const tr = this.trace;
+    if (!tr) return null;
+    this.trace = null;
+    const frames = Math.min(tr.n, tr.cap);
+    const first = tr.n > tr.cap ? tr.n % tr.cap : 0;
+    const out: FrameTrace = {
+      frames,
+      frame: new Uint32Array(frames),
+      levelRefreshed: new Int8Array(frames),
+      refreshDrift: new Float32Array(frames),
+      backlog: new Uint8Array(frames),
+      requested: new Uint32Array(frames),
+      allocated: new Uint32Array(frames),
+      rendered: new Uint32Array(frames),
+      deferred: new Uint32Array(frames),
+      dynamicPages: new Uint32Array(frames),
+    };
+    try {
+      await tr.gpu.mapAsync(GPUMapMode.READ);
+      const c = new Uint32Array(tr.gpu.getMappedRange());
+      for (let i = 0; i < frames; i++) {
+        const slot = (first + i) % tr.cap;
+        const o = slot * COUNTER_COUNT;
+        out.frame[i] = tr.frame[slot];
+        out.levelRefreshed[i] = tr.level[slot];
+        out.refreshDrift[i] = tr.drift[slot];
+        out.backlog[i] = tr.backlog[slot];
+        out.requested[i] = c[o + C_REQUESTED];
+        out.allocated[i] = c[o + C_ALLOC];
+        out.rendered[i] = Math.min(c[o + C_RENDER], this.tuning.renderBudget);
+        out.deferred[i] = c[o + C_DEFERRED];
+        out.dynamicPages[i] = Math.min(c[o + C_DYN_PAGES], this.tuning.dynamicBudget);
+      }
+      tr.gpu.unmap();
+    } finally {
+      tr.gpu.destroy();
+    }
+    return out;
   }
 
   /**
@@ -1430,6 +1547,8 @@ export class PagedShadowCore {
   private refreshLevels(dir: Vec3): void {
     let worst = -1;
     let worstRatio = 1;
+    let worstAngle = NaN;
+    let past = 0;
     for (let l = 0; l < this.levelCount; l++) {
       const lv = this.levels[l];
       if (lv.invalidate) {
@@ -1438,11 +1557,16 @@ export class PagedShadowCore {
       }
       const angle = (Math.acos(Math.min(1, Math.max(-1, dot(lv.dir, dir)))) * 180) / Math.PI;
       const ratio = angle / (this.tuning.bandDegrees * 2 ** l);
+      if (ratio >= 1) past++;
       if (ratio >= worstRatio) {
         worstRatio = ratio;
         worst = l;
+        worstAngle = angle;
       }
     }
+    this.refreshLevel = worst;
+    this.refreshDrift = worstAngle;
+    this.refreshBacklog = Math.max(0, past - 1);
     if (worst >= 0) {
       this.setLevelBasis(worst, dir);
       this.levels[worst].invalidate = true;

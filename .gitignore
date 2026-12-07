@@ -38,3 +38,4 @@ Thumbs.db
 # consumer test install
 test/consumer/node_modules/
 test/consumer/package-lock.json
+bench-out/
