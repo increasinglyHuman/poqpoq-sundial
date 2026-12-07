@@ -300,6 +300,10 @@ export class CaptureRun {
     const n = core.pagesPerSide;
     this.write(`${pre}table.bin`, table.slice(level * n * n * 2, (level + 1) * n * n * 2), "uint32", [n, n, 2], "table");
     this.write(`${pre}pages.bin`, pages, "float32", [keep.length, core.pageSize, core.pageSize], "pages");
+    // Each pages.bin row's table slot, so a projected subset maps back to the table.
+    const wrap = (a: number) => ((a % n) + n) % n;
+    const slots = Uint16Array.from(keep, (r) => wrap(r.ay) * n + wrap(r.ax));
+    this.write(`${pre}page_slots.bin`, slots, "uint16", [keep.length], "page_slots");
     this.write(`${pre}level_used.bin`, ev.level, "uint8", [this.nReceivers], "level_used");
     this.write(`${pre}shadow.bin`, ev.shadow, "float32", [this.nReceivers], "shadow");
     const rec = this.record(id, kind, level, p.seq, lv, sun, drained, keep, resident.length);
@@ -531,6 +535,7 @@ fn world(px: vec2i) -> vec4f {
       conventions: {
         depth: "d = (dot(p, basis.dir) - zMin) / zRange, 0..1, 0 nearest the sun, unbiased as stored",
         pages: "pages.bin [page][j][i], i fastest; i along basis.right, j along basis.up, both increasing; texel (i, j) of page (ax, ay) is centred at page-space (ax + (i+0.5)/page_px, ay + (j+0.5)/page_px)",
+        page_slots: "page_slots.bin u16 [page]: each pages.bin row's table slot, wrap(ay) * n + wrap(ax); rows are in slot order (a subset when capture.pages is projected)",
         page_space: "(dot(p, right), dot(p, up)) / page_world_m",
         light_view_proj: "column-major; world -> (page-space x, page-space y, depth d)",
         table: "u32 (entry, tag) per slot of the level's window; entry & 0xFFFF = phys, 0x20000 = VALID; tag = (ax & 0xFFFF) | (ay << 16); slot = wrap(ay) * n + wrap(ax)",
