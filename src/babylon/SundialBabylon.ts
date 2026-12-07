@@ -471,7 +471,13 @@ export class SundialBabylon {
   /** The fallback path's depth snapshot, reused: captured once a frame, consumed by the next update. */
   private readonly snapshotStore: DepthSnapshot = { texture: null as unknown as GPUTexture, invViewProj: new Float32Array(16) };
   /** update()'s input to the core, reused every frame (the core keeps no reference to it). */
-  private readonly frameInput: { eye: Vec3; lightDir: Vec3; pixelWorldSizeAt1m: number; depth?: DepthSnapshot } = {
+  /**
+   * The light direction `frames` frames from now, when the sun's path is
+   * known (a sky clock): lets the core prebuild the next light bases
+   * (PagedShadowOptions.prebuildSlots, Tuning.prebuildFrames). Null: no prebuild.
+   */
+  sunAhead: ((frames: number) => Vec3) | null = null;
+  private readonly frameInput: { eye: Vec3; lightDir: Vec3; pixelWorldSizeAt1m: number; depth?: DepthSnapshot; sunAhead?: (frames: number) => Vec3 } = {
     eye: [0, 0, 0],
     lightDir: [0, 0, 0],
     pixelWorldSizeAt1m: 0,
@@ -956,6 +962,7 @@ export class SundialBabylon {
     input.lightDir[2] = dir.z;
     input.pixelWorldSizeAt1m = (2 * Math.tan(camera.fov / 2)) / engine.getRenderHeight();
     input.depth = snap && snap.texture === current ? snap : undefined;
+    input.sunAhead = this.sunAhead ?? undefined;
     this.core.update(input);
   }
 

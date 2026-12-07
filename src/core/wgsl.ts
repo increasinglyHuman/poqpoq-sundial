@@ -3,6 +3,13 @@
 // fragment shaders after declaring the bindings listed there.
 
 export const MAX_LEVELS = 8;
+/**
+ * Page-table maps (PsParams.levels entries): the live clipmap levels first,
+ * then the prebuild staging maps (PagedShadowOptions.prebuildSlots). A live
+ * level L is always map L; a staging map is a second table for one level,
+ * rendered in that level's NEXT light basis and swapped in at its crossing.
+ */
+export const MAX_MAPS = 16;
 
 /** Pool texels per min/max atlas texel on each axis (see minmax.ts). */
 export const MINMAX_TILE = 2;
@@ -10,7 +17,7 @@ export const MINMAX_TILE = 2;
 /** Byte size of one PsLevel (7 × vec4). */
 export const LEVEL_BYTES = 7 * 16;
 /** Byte offset of the invalidation regions that trail PsParams. */
-export const PARAMS_HEADER_BYTES = 5 * 16 + 64 + 2 * 16 + MAX_LEVELS * LEVEL_BYTES;
+export const PARAMS_HEADER_BYTES = 5 * 16 + 64 + 2 * 16 + MAX_MAPS * LEVEL_BYTES;
 /** u32 word offset of levels[0] in PsParams. */
 export const LEVELS_WORD = (5 * 16 + 64 + 2 * 16) / 4;
 /** u32 word offset of PsParams.shade. */
@@ -21,6 +28,7 @@ export const PARAMS_BYTES = PARAMS_HEADER_BYTES + MAX_REGIONS * 32;
 
 export const COMMON_WGSL = /* wgsl */ `
 const PS_MAX_LEVELS: u32 = ${MAX_LEVELS}u;
+const PS_MAX_MAPS: u32 = ${MAX_MAPS}u;
 const PS_PHYS_MASK: u32 = 0xFFFFu;
 const PS_MAPPED: u32 = 0x10000u;
 const PS_VALID: u32 = 0x20000u;
@@ -32,10 +40,15 @@ struct PsLevel {
   right: vec4f,   // xyz light-space X axis, w = page world size
   up: vec4f,      // xyz light-space Y axis, w = 1 / page world size
   dir: vec4f,     // xyz light direction,    w = texel world size
-  depth: vec4f,   // x = zMin, y = 1 / zRange, z = zRange
-  window: vec4i,  // xy = absolute page coords of the window origin
+  depth: vec4f,   // x = zMin, y = 1 / zRange, z = zRange,
+                  // w (live level) = weight of this map while blending from its old map (0 = no blend)
+  window: vec4i,  // xy = absolute page coords of the window origin;
+                  // z = companion map + 1 (live level: its staging map, being prebuilt or holding
+                  //     the old map during a blend; staging map: its owner level + 1); 0 = none
   scene: vec4i,   // xy..zw = page rect covered by the scene bounds
   flags: vec4u,   // x = invalidate every page of this level this frame
+                  // staging maps only: y = swap with live level y - 1 this frame (0 = no swap),
+                  // z = frames left to prebuild in, w = bits: 1 release every page, 2 swap requests too
 };
 
 struct PsParams {
@@ -48,10 +61,14 @@ struct PsParams {
   screen: vec4f,  // x = depth width, y = depth height, z = marking stride in pixels, w = 1 when depth is bound (2: reversed-Z)
   shade: vec4f,   // x = darkness: light left in full shadow (0 = black, 1 = no shadow), as Babylon's setDarkness;
                   // y = 1 when psMinMax is live for every valid page (the receiver's PCF early-out);
-                  // z = 1 to rotate the page-marking sample through its stride cell each frame (markRotate); w unused
-  levels: array<PsLevel, PS_MAX_LEVELS>,
+                  // z = 1 to rotate the page-marking sample through its stride cell each frame (markRotate);
+                  // w = staging map count (they follow the grid.x live levels)
+  levels: array<PsLevel, PS_MAX_MAPS>,
   regions: array<vec4f>, // world-space invalidation boxes as (min, max) pairs
 };
+
+// Live levels plus staging maps: every table the kernels manage.
+fn psMapCount() -> u32 { return psParams.grid.x + u32(psParams.shade.w); }
 
 fn psWrap(a: i32, n: i32) -> i32 { return ((a % n) + n) % n; }
 
@@ -172,13 +189,36 @@ fn psShadowFront(posW: vec3f, normalW: vec3f) -> f32 {
 // Returns 1 for fully lit, 0 for fully shadowed.
 fn psVisibility(posW: vec3f, normalW: vec3f) -> f32 {
   let nl = psParams.grid.x;
-  let n = i32(psParams.grid.y);
-  let s = f32(psParams.pool.z);
   let footprint = max(distance(posW, psParams.camera.xyz) * psParams.camera.w, 1e-6);
   let wanted = ceil(log2(footprint / psParams.levels[0].dir.w) + psParams.tuning.x);
   var level = u32(clamp(wanted, 0.0, f32(nl - 1u)));
   loop {
     if (level >= nl) { break; }
+    let v = psVisibilityAt(level, posW, normalW);
+    let blend = psParams.levels[level].depth.w;
+    if (blend > 0.0) {
+      // Just after a prebuilt swap: the old map stays resident for a few
+      // frames and the result moves from it to the new one (uniform branch).
+      let old = psVisibilityAt(u32(psParams.levels[level].window.z - 1), posW, normalW);
+      if (old >= 0.0) {
+        psDebugLevel = f32(level);
+        return select(old, mix(old, v, blend), v >= 0.0);
+      }
+    }
+    if (v >= 0.0) {
+      psDebugLevel = f32(level);
+      return v;
+    }
+    level++;
+  }
+  return 1.0;
+}
+
+// The filtered visibility from one map, or -1 when its page is missing.
+fn psVisibilityAt(level: u32, posW: vec3f, normalW: vec3f) -> f32 {
+  let n = i32(psParams.grid.y);
+  let s = f32(psParams.pool.z);
+  {
     let lv = psParams.levels[level];
     let p = posW + normalW * (psParams.tuning.y * lv.dir.w);
     let lp = vec2f(dot(p, lv.right.xyz), dot(p, lv.up.xyz)) * lv.up.w;
@@ -186,7 +226,6 @@ fn psVisibility(posW: vec3f, normalW: vec3f) -> f32 {
     if (psInWindow(lv, page, n)) {
       let phys1 = psLookup(level, page);
       if (phys1 != 0u) {
-        psDebugLevel = f32(level);
         // Clamped to the far plane: a receiver past the depth range (a sea beyond
         // the scene bounds) would otherwise fail every tap against the cleared
         // pool (1.0) and read shadowed. At 1.0 it is lit unless a caster in range
@@ -246,9 +285,8 @@ fn psVisibility(posW: vec3f, normalW: vec3f) -> f32 {
         return sum / 9.0;
       }
     }
-    level++;
   }
-  return 1.0;
+  return -1.0;
 }
 
 // Scale a light colour by the shadow term; in debug mode, replace it with the
