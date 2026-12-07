@@ -537,6 +537,7 @@ fn world(px: vec2i) -> vec4f {
         shadow: "psVisibility (Sundial's receiver WGSL) at receivers + receiver_normals, against this frame's pool; 1 lit, 0 shadowed",
         level_used: "level psVisibility sampled after fallback; 255 = no level had the page (lit)",
         normals: "geometric, from neighbouring camera-depth samples, facing the camera (not Babylon's shading normals)",
+        orientation_check: "verified 2026-12-07 on village/low (sundial 4add810): a single-texel depth test on pages.bin with this addressing agrees with shadow on 100% of decisive receivers (shadow 0 or 1, level_used == level); flipping j or i gives 12-79%",
       },
       receivers: { count: this.nReceivers, grid: this.receiverGrid },
       casters: this.casterInfo,

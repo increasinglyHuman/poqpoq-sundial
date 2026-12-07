@@ -6,6 +6,16 @@ may change the API.
 
 ## Unreleased
 
+### Core (capture, read-only)
+
+- `basisFor`, `predictRefresh`, `levelState`, `readPageTable`, `readPages`, `evaluateReceivers` (the
+  receiver lookup at given points), `exportCasters`, `alphaMask`: what a capture of the shadow pages needs.
+  None runs unless called.
+
+### Lab
+
+- `?capture=1` and `scripts/capture.mjs`: shadow-page captures (ephemeris-capture/1); `?elMin`/`?elMax`.
+
 ### Core
 
 - `startTrace()` / `stopTrace()`: a per-frame record of sun level refreshes (level, drift, backlog) and
