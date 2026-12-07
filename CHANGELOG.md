@@ -6,6 +6,16 @@ may change the API.
 
 ## Unreleased
 
+### Core
+
+- `startTrace()` / `stopTrace()`: a per-frame record of sun level refreshes (level, drift, backlog) and
+  page counters, copied on the GPU every frame and read back once. Off unless started; `frameNumber`.
+
+### Lab
+
+- Sun sweeps (`?sweep=az|el|tod`, `?rate=`, `?sweepDt=`) and `SWEEP=1` mode in `scripts/bench.mjs`:
+  per-frame GPU frame time, p50/p99/max, refresh vs other frames, band crossings per level per minute.
+
 ### Babylon adapter
 
 - `cpuAlphaCanvas` option (default false, as before): the alpha-mask canvas is created with
