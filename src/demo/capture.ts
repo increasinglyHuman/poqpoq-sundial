@@ -16,7 +16,7 @@
 // Files are POSTed to /__capture/<name>; scripts/capture.mjs writes them to
 // disk (nothing leaves the machine). window.__captureDone is set at the end.
 
-import type { PagedShadowCore, Vec3 } from "../core/PagedShadowCore";
+import { CASTER_RASTER, type PagedShadowCore, type Vec3 } from "../core/PagedShadowCore";
 import type { SunSweep } from "./sweep";
 
 type Basis = { dir: Vec3; right: Vec3; up: Vec3; zMin: number; zRange: number };
@@ -531,9 +531,11 @@ fn world(px: vec2i) -> vec4f {
         normalOffset: t.normalOffset, depthBias: t.depthBias, lodBias: t.lodBias, darkness: t.darkness,
         pageSize: core.pageSize, pagesPerSide: core.pagesPerSide, levelCount: core.levelCount,
         eye: this.h.eye(), pixelWorldAt1m: this.h.pixelWorldSizeAt1m(),
+        // The caster raster state, as the pool was drawn (WebGPU GPUDepthStencilState / cullMode).
+        caster_raster: { ...CASTER_RASTER, format: "depth32float" },
       },
       conventions: {
-        depth: "d = (dot(p, basis.dir) - zMin) / zRange, 0..1, 0 nearest the sun, unbiased as stored",
+        depth: "d = (dot(p, basis.dir) - zMin) / zRange, 0..1, 0 nearest the sun. Vertices are written unbiased (clamped to 0..1), but the stored pages carry the caster raster bias (constants.caster_raster): per triangle, + depthBiasSlopeScale * max(|dd/dx|, |dd/dy|) per pool texel (unclamped, depthBiasClamp 0) + depthBias * 2^(exponent(max d) - 23). Both faces are drawn (cullMode none) and the nearest wins (less). The receiver then subtracts constants.depthBias texels along dir at lookup.",
         pages: "pages.bin [page][j][i], i fastest; i along basis.right, j along basis.up, both increasing; texel (i, j) of page (ax, ay) is centred at page-space (ax + (i+0.5)/page_px, ay + (j+0.5)/page_px)",
         page_slots: "page_slots.bin u16 [page]: each pages.bin row's table slot, wrap(ay) * n + wrap(ax); rows are in slot order (a subset when capture.pages is projected)",
         page_space: "(dot(p, right), dot(p, up)) / page_world_m",

@@ -2144,8 +2144,8 @@ ${RECEIVER_WGSL}
       format: "depth32float",
       depthWriteEnabled: true,
       depthCompare: compare,
-      depthBias: bias ? 1 : 0,
-      depthBiasSlopeScale: bias ? 1.5 : 0,
+      depthBias: bias ? CASTER_RASTER.depthBias : 0,
+      depthBiasSlopeScale: bias ? CASTER_RASTER.depthBiasSlopeScale : 0,
     });
     this.clearPipeline = d.createRenderPipeline({
       label: "ps.clear",
@@ -2159,16 +2159,16 @@ ${RECEIVER_WGSL}
       layout: rasterPL,
       vertex: { module: rasterModule, entryPoint: "opaqueVS" },
       fragment: this.useClipDistances ? undefined : { module: rasterModule, entryPoint: "opaqueFS", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: depth("less", true),
+      primitive: { topology: "triangle-list", cullMode: CASTER_RASTER.cullMode },
+      depthStencil: depth(CASTER_RASTER.depthCompare, true),
     });
     this.alphaPipeline = d.createRenderPipeline({
       label: "ps.alpha",
       layout: rasterPL,
       vertex: { module: rasterModule, entryPoint: "alphaVS" },
       fragment: { module: rasterModule, entryPoint: "alphaFS", targets: [] },
-      primitive: { topology: "triangle-list", cullMode: "none" },
-      depthStencil: depth("less", true),
+      primitive: { topology: "triangle-list", cullMode: CASTER_RASTER.cullMode },
+      depthStencil: depth(CASTER_RASTER.depthCompare, true),
     });
 
     if (this.staticPool) {
@@ -2196,20 +2196,32 @@ ${RECEIVER_WGSL}
         layout: rasterPL,
         vertex: { module: rasterModule, entryPoint: "opaqueDynamicVS" },
         fragment: this.useClipDistances ? undefined : { module: rasterModule, entryPoint: "opaqueFS", targets: [] },
-        primitive: { topology: "triangle-list", cullMode: "none" },
-        depthStencil: depth("less", true),
+        primitive: { topology: "triangle-list", cullMode: CASTER_RASTER.cullMode },
+        depthStencil: depth(CASTER_RASTER.depthCompare, true),
       });
       this.alphaDynamicPipeline = d.createRenderPipeline({
         label: "ps.alphaDynamic",
         layout: rasterPL,
         vertex: { module: rasterModule, entryPoint: "alphaDynamicVS" },
         fragment: { module: rasterModule, entryPoint: "alphaFS", targets: [] },
-        primitive: { topology: "triangle-list", cullMode: "none" },
-        depthStencil: depth("less", true),
+        primitive: { topology: "triangle-list", cullMode: CASTER_RASTER.cullMode },
+        depthStencil: depth(CASTER_RASTER.depthCompare, true),
       });
     }
   }
 }
+
+/**
+ * The caster passes' raster state (opaque and alpha, static and dynamic). The
+ * pool stores depth with this hardware bias applied; captures report it.
+ */
+export const CASTER_RASTER = {
+  cullMode: "none",
+  depthCompare: "less",
+  depthBias: 1,
+  depthBiasSlopeScale: 1.5,
+  depthBiasClamp: 0,
+} as const;
 
 /** The 3 affine rows of the column-major 4x4 at m[o..], written to dst[d..d+12]. */
 function writeAffineRows(dst: Float32Array, d: number, m: Float32Array | number[], o: number): void {
