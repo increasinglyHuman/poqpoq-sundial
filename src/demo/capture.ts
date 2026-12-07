@@ -56,6 +56,7 @@ export class CaptureRun {
   private readonly stride: number[] = [];
   private readonly seen: number[] = [];
   private readonly taken: number[] = [];
+  private readonly counted: string[] = [];
   private readonly endT: number;
   private readonly files: FileEntry[] = [];
   private readonly captures: Record<string, unknown>[] = [];
@@ -113,8 +114,21 @@ export class CaptureRun {
       const nextT = sw.t + sw.opts.fixedDt!;
       const next = sw.at(nextT);
       const nextDir = sunDir(next.az, next.el);
-      const l = this.h.core.predictRefresh(nextDir);
-      if (l >= 0 && this.levels.includes(l) && this.taken[l] < this.cap && this.seen[l]++ % this.stride[l] === 0) {
+      // A target level is due when its OWN drift reaches its band at the next
+      // step. (Waiting until it wins the one refresh slot is too late at fast
+      // rates: it is backlogged by then, and refreshes while we hold.) Holding
+      // here drains the finer levels, so on release it wins the slot.
+      let l = -1;
+      const nd = Math.hypot(nextDir[0], nextDir[1], nextDir[2]);
+      for (const c of this.levels) {
+        const lv = this.h.core.levelState(c);
+        const crossed = angleDeg(lv.dir, [nextDir[0] / nd, nextDir[1] / nd, nextDir[2] / nd]) >= lv.bandDegrees;
+        const key = lv.dir.join(",");
+        if (!crossed || this.counted[c] === key) continue;
+        this.counted[c] = key; // one count per crossing: its basis changes when it refreshes
+        if (l < 0 && this.taken[c] < this.cap && this.seen[c]++ % this.stride[c] === 0) l = c;
+      }
+      if (l >= 0) {
         sw.running = false;
         this.pending = { level: l, nextT, seq: this.taken[l], before: this.h.core.levelState(l), nextDir };
         this.state = "holdBefore";
