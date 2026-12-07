@@ -313,14 +313,23 @@ async function main() {
   let capture: CaptureRun | null = null;
   if (q.get("capture") === "1" && sweep) {
     const internals = sundial as unknown as {
-      depthSnapshot: { texture: GPUTexture; invViewProj: Float32Array } | null;
+      depthOf: (c: typeof camera) => GPUTexture | undefined;
       frameInput: { pixelWorldSizeAt1m: number };
     };
+    // The world camera's depth (as the adapter marks from) and its clip-to-world
+    // matrix. Camera and scene are static during a capture, so the depth read
+    // after any rendered frame is the same.
+    const inv = new Matrix();
     capture = new CaptureRun(
       {
         core: sundial.core,
         sweep,
-        depth: () => internals.depthSnapshot,
+        depth: () => {
+          const texture = sundial.core.frameNumber > 30 ? internals.depthOf(camera) : undefined;
+          if (!texture) return null;
+          camera.getTransformationMatrix().invertToRef(inv);
+          return { texture, invViewProj: new Float32Array(inv.m) };
+        },
         device: (engine as unknown as { _device: GPUDevice })._device,
         eye: () => [camera.globalPosition.x, camera.globalPosition.y, camera.globalPosition.z],
         pixelWorldSizeAt1m: () => internals.frameInput.pixelWorldSizeAt1m,
@@ -548,6 +557,7 @@ async function main() {
     bench,
     sweepBench,
     sweep,
+    capture: () => capture,
     thinMover: () => thinMover, sundial, scene, engine, state, setMode, stats: () => sundial.core.stats };
   engine.runRenderLoop(() => scene.render());
   window.addEventListener("resize", () => engine.resize());
