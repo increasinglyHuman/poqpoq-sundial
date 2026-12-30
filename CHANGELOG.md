@@ -4,6 +4,14 @@ All notable changes to `@poqpoq/sundial`. The project follows
 [semantic versioning](https://semver.org/); while it is 0.x, a minor version
 may change the API.
 
+## 0.1.2 (world-0.1 maintenance branch) — 2026-12-30
+
+### Babylon adapter
+
+- A receiver leaves `SundialBabylon` when its material is disposed. The list kept every material it ever met, about
+  38 KB for each person who came and went in poqpoq World, and `addReceivers` searched all of it for each new one.
+  A disposed instance now lists nobody.
+
 ## 0.1.1 (world-0.1 maintenance branch) — 2026-12-05
 
 ### Babylon adapter

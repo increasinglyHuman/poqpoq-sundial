@@ -36,6 +36,11 @@ for (const engine of ["webgl2", "webgpu", "webgpu&pp=1", "webgpu&nofeat=1", "web
       res.late.plugin && res.late.enabled &&
       // a receiver clones without throwing, the clone receives, and serialization leaves the plugin out
       res.clone.ok && res.clone.plugin && res.clone.enabled && res.clone.serialized &&
+      // disposed materials leave the receiver list, shared ones only by their own dispose, and those
+      // who stay still follow setEnabled; a disposed instance keeps nobody
+      res.arrive.listedWhileHere === 100 && res.arrive.leftOver === 0 && res.arrive.brief === 0 && res.arrive.moved && res.arrive.sharedListed === 1 &&
+      res.arrive.otherListed === 1 && res.arrive.otherAfter === 0 && res.arrive.goneHosts === 0 &&
+      res.arrive.stays.off === false && res.arrive.stays.on === true && res.disposedList === 0 &&
       // boxes that differ only by fractions of a unit are two geometries, not one
       res.distinct.added === 2 &&
       // a member hidden in the live buffer casts from instanceMatrices: its shadow darkens the frame
