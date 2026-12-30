@@ -130,6 +130,44 @@ try {
       } catch (e) {
         r.clone = { ok: false, error: String(e).slice(0, 160) };
       }
+      // People come and go: a disposed material leaves the receiver list (it stayed there for ever, about 38 KB
+      // a person in poqpoq World, 2026-12-30), and the 2,000th to arrive costs what the first did.
+      {
+        const listed = () => sd.plugins.size ?? sd.plugins.length, before = listed();
+        const add = sd.addReceivers; let spent = 0;
+        sd.addReceivers = function (m) { const t = performance.now(); add.call(this, m); spent += performance.now() - t; };
+        const batch = []; let gone = null;
+        for (let k = 0; k < 20; k++) {
+          spent = 0;
+          const people = Array.from({ length: 100 }, (_, i) => new StandardMaterial(`person${k}-${i}`, scene));
+          await frames(2); // announced a task later
+          batch.push(+(spent * 10).toFixed(1)); // microseconds each
+          if (k === 0) r.arrive = { listedWhileHere: listed() - before };
+          gone = people[0].pluginManager.getPlugin("Sundial");
+          for (const m of people) m.dispose();
+        }
+        sd.addReceivers = add;
+        // Gone before Babylon announced it: never listed. Moved out of the scene and back: listed.
+        for (let i = 0; i < 100; i++) new StandardMaterial(`brief${i}`, scene).dispose();
+        const moved = new StandardMaterial("moved", scene); scene.removeMaterial(moved);
+        await frames(3);
+        r.arrive.brief = listed() - before - 1; r.arrive.moved = !!moved.pluginManager?.getPlugin("Sundial"); moved.dispose();
+        // Shared by two: one mesh leaving, or a second add, changes nothing. Only its own dispose does.
+        const shared = new StandardMaterial("shared", scene), a = MeshBuilder.CreateBox("sa", {}, scene), b = MeshBuilder.CreateBox("sb", {}, scene);
+        a.material = b.material = shared; await frames(2); a.dispose(); sd.addReceivers([shared]);
+        const one = listed() - before;
+        // Two live instances list it: both let go.
+        const other = new SundialBabylon(scene, sun, { sceneMin: [-1, -1, -1], sceneMax: [1, 1, 1], levels: 5 });
+        other.addReceivers([shared]);
+        const twice = other.plugins.size ?? other.plugins.length;
+        b.dispose(); shared.dispose();
+        Object.assign(r.arrive, { usEach: { first100: batch[0], second100: batch[1], last100: batch[19] }, leftOver: listed() - before, sharedListed: one, otherListed: twice, otherAfter: other.plugins.size ?? other.plugins.length, goneHosts: gone.hosts?.size });
+        other.dispose();
+        // Whoever stays still hears of every change.
+        const on = () => !!lateGround.subMeshes[0].materialDefines?.PSENABLED;
+        sd.setEnabled(false); await frames(5); const off = on();
+        sd.setEnabled(true); await frames(10); r.arrive.stays = { off, on: on() };
+      }
       // A thin host whose live buffer is a VIEW (World's distance culling zero-scales far members):
       // registered with its real transforms via instanceMatrices, the hidden member still casts.
       {
@@ -319,6 +357,7 @@ try {
       // A host rebuilds its backend (World re-applies on camera swaps and vetoes): dispose, then a
       // new instance on the same scene must take over the materials' existing receivers.
       sd.dispose();
+      r.disposedList = sd.plugins.size ?? sd.plugins.length;
       await frames(3);
       const sd2 = new SundialBabylon(scene, sun, { sceneMin: [-20, -1, -20], sceneMax: [20, 10, 20], levels: 5 });
       sd2.addCaster(ground); sd2.addCaster(box); sd2.addReceivers([mat, late, ...(pbrGround ? [pbrGround] : [])]); sd2.start();

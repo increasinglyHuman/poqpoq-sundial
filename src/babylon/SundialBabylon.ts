@@ -495,7 +495,8 @@ export class SundialBabylon {
   private readonly alphaLayers = new Map<string, AlphaLayer>();
   private warnedAlphaLayers = false;
   private disposed = false;
-  private readonly plugins: SundialPlugin[] = [];
+  /** The receivers. A disposed material takes its own out (SundialPlugin.dispose). */
+  private readonly plugins = new Set<SundialPlugin>();
   private observer: Observer<Scene> | null = null;
   private running = false;
   private afterCameraObserver: Observer<Camera> | null = null;
@@ -530,6 +531,7 @@ export class SundialBabylon {
 
   private readonly receiveNewMaterials: (material: Material) => boolean;
   private newMaterialObserver: Observer<Material> | null = null;
+  private removedMaterialObserver: Observer<Material> | null = null;
 
   constructor(scene: Scene, light: DirectionalLight, options: SundialBabylonOptions) {
     this.scene = scene;
@@ -828,17 +830,25 @@ export class SundialBabylon {
    */
   addReceivers(materials: Material[]): void {
     for (const m of materials) {
-      if (!canReceive(m) || this.plugins.some((p) => p.target === m)) continue;
+      if (!canReceive(m)) continue;
       // A material keeps its plugin for life, and Babylon rejects a second one
       // of the same name. A material that an earlier (possibly disposed)
       // instance reached is rebound to this one instead.
       const existing = m.pluginManager?.getPlugin<SundialPlugin>("Sundial");
-      if (existing) {
+      if (!existing) {
+        this.plugins.add(new SundialPlugin(m, this));
+      } else if (!this.plugins.has(existing)) {
+        existing.hosts.add(this);
         existing.host = this;
         existing.markAllDefinesAsDirty();
-        this.plugins.push(existing);
-      } else this.plugins.push(new SundialPlugin(m, this));
+        this.plugins.add(existing);
+      }
     }
+  }
+
+  /** @internal A receiver's material is gone: forget it, or the list keeps it alive as long as the shadows. */
+  forgetReceiver(plugin: SundialPlugin): void {
+    this.plugins.delete(plugin);
   }
 
   /** Shadow darkness, as Babylon's ShadowGenerator.setDarkness: 0 = black, 1 = invisible. */
@@ -860,8 +870,16 @@ export class SundialBabylon {
     this.afterCameraObserver = this.scene.onAfterCameraRenderObservable.add((camera) => this.captureDepth(camera));
     // A plugin must attach when its material is constructed, as Babylon's own
     // RegisterMaterialPlugin does, so content streamed in later receives too.
+    const gone = new WeakSet<Material>();
     this.newMaterialObserver = this.scene.onNewMaterialAddedObservable.add((m) => {
-      if (this.receiveNewMaterials(m)) this.addReceivers([m]);
+      if (!gone.has(m) && this.receiveNewMaterials(m)) this.addReceivers([m]);
+    });
+    // Babylon announces a new material a task later. One disposed before that
+    // would be listed after its end, and nothing would ever take it out.
+    // dispose() leaves the scene first, then tells: only that marks it, not a
+    // material that merely moves to a container.
+    this.removedMaterialObserver = this.scene.onMaterialRemovedObservable.add((m) => {
+      if (canReceive(m) && !m.pluginManager?.getPlugin("Sundial")) m.onDisposeObservable.addOnce(() => gone.add(m));
     });
   }
 
@@ -881,9 +899,12 @@ export class SundialBabylon {
     this.observer?.remove();
     this.afterCameraObserver?.remove();
     this.newMaterialObserver?.remove();
-    this.observer = this.afterCameraObserver = this.newMaterialObserver = null;
+    this.removedMaterialObserver?.remove();
+    this.observer = this.afterCameraObserver = this.newMaterialObserver = this.removedMaterialObserver = null;
     this.disposed = true;
     this.setEnabled(false);
+    for (const p of this.plugins) p.hosts.delete(this);
+    this.plugins.clear();
     this.running = false;
     this.dynamics.length = 0;
     this.statics.clear();
@@ -1052,12 +1073,13 @@ for (let k = 0; k < MAX_LIGHTS; k++) DEFINES[`PSLIGHT${k}`] = false;
 class SundialPlugin extends MaterialPluginBase {
   /** The instance whose shadows this material samples; rebound when a new instance adds it. */
   host: SundialBabylon;
-  readonly target: Material;
+  /** Every live instance that lists this receiver. */
+  readonly hosts = new Set<SundialBabylon>();
 
   constructor(material: Material, host: SundialBabylon) {
     super(material, "Sundial", PLUGIN_PRIORITY, { ...DEFINES });
     this.host = host;
-    this.target = material;
+    this.hosts.add(host);
     // Never serialized: Material.clone() (and parse) rebuilds plugins by class
     // name through Babylon's type registry, which cannot construct this one (it
     // needs its host), so a clone threw "BABYLON.SundialPlugin not found" (field
@@ -1069,6 +1091,12 @@ class SundialPlugin extends MaterialPluginBase {
 
   override getClassName(): string {
     return "SundialPlugin";
+  }
+
+  /** Babylon calls this when the material is disposed, and only then: a mesh that leaves does not end a shared one. */
+  override dispose(): void {
+    for (const h of this.hosts) h.forgetReceiver(this);
+    this.hosts.clear();
   }
 
   override isCompatible(shaderLanguage: ShaderLanguage): boolean {
