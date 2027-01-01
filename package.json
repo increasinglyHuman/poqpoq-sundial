@@ -48,6 +48,7 @@
     "build": "vite build --config vite.lib.config.ts && tsc -p tsconfig.build.json",
     "build:demo": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --test test/unit/depthOrientation.test.mjs",
     "test:consumer": "npm run build && cd test/consumer && npm install --no-audit --no-fund && node probe.mjs"
   },
   "peerDependencies": {
