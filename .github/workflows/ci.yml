@@ -20,6 +20,8 @@ jobs:
       - run: npm ci
       - name: Typecheck
         run: npm run typecheck
+      - name: Unit tests
+        run: npm test
       # The demo's default outDir is dist/, the package's; keep them apart.
       - name: Build the demo
         run: npx vite build --outDir demo-dist
