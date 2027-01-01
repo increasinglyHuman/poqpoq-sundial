@@ -4,6 +4,16 @@ All notable changes to `@poqpoq/sundial`. The project follows
 [semantic versioning](https://semver.org/); while it is 0.x, a minor version
 may change the API.
 
+## 0.1.3 (world-0.1 maintenance branch) — unreleased
+
+### Babylon adapter
+
+- Page marking reads the depth of a camera that renders through post-processes (or into its own target) the right
+  way up. Babylon's WebGPU engine draws into targets upside down; marking took the picture as upright and ordered
+  the pages of the mirrored half of the screen, so what was really in view often fell back to the coarsest level:
+  blurred shadows, most of all looking down a slope, and sunlight leaking through walls. Cameras that draw straight to
+  the canvas, and targets that opt out of the flip (`_disableEngineYFlip`), are unchanged.
+
 ## 0.1.2 (world-0.1 maintenance branch) — 2026-12-30
 
 ### Babylon adapter
