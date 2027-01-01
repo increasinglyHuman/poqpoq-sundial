@@ -25,6 +25,7 @@ import { PagedShadowCore, type InstanceGroup, type PagedShadowOptions, type Vec3
 import type { GeometryInput } from "../core/geometry";
 import type { SkinInput } from "../core/skin";
 import { COMMON_WGSL, RECEIVER_WGSL } from "../core/wgsl";
+import { comesOutUpsideDown, turnUpDown } from "./depthOrientation";
 import { compact, compactSkin, contentHash } from "../core/host";
 
 // Babylon adapter. The core owns every GPU resource and runs on Babylon's own
@@ -388,6 +389,16 @@ export function isDepthTexture(texture: { format?: string } | null | undefined):
 
 const NO_DEPTH = Symbol("no-depth");
 
+/** The target a camera's geometry is drawn into; null when it is the canvas. */
+function cameraTarget(camera: Camera, scene: Scene): RenderTargetWrapper | null {
+  const cam = camera as Camera & { _getFirstPostProcess?: () => { inputTexture?: RenderTargetWrapper } | null };
+  return (
+    camera.outputRenderTarget?.renderTarget ??
+    (scene.postProcessesEnabled ? cam._getFirstPostProcess?.()?.inputTexture : undefined) ??
+    null
+  );
+}
+
 /**
  * The depth buffer a camera's geometry actually lands in. A camera with an
  * output render target, or with post-processes (World's world camera renders
@@ -397,11 +408,7 @@ const NO_DEPTH = Symbol("no-depth");
  * can fall back to the main buffer.
  */
 function cameraDepth(camera: Camera, scene: Scene): GPUTexture | typeof NO_DEPTH | null {
-  const cam = camera as Camera & { _getFirstPostProcess?: () => { inputTexture?: RenderTargetWrapper } | null };
-  const target =
-    camera.outputRenderTarget?.renderTarget ??
-    (scene.postProcessesEnabled ? cam._getFirstPostProcess?.()?.inputTexture : undefined) ??
-    null;
+  const target = cameraTarget(camera, scene);
   if (!target) return null;
   const texture = (target._depthStencilTexture?._hardwareTexture as { underlyingResource?: GPUTexture } | null | undefined)
     ?.underlyingResource;
@@ -896,6 +903,8 @@ export class SundialBabylon {
     const depth = this.depthOf(camera);
     if (!depth) return;
     camera.getTransformationMatrix().invertToRef(this.scratch);
+    // Babylon draws into a target upside down, so the picture's rows run the other way there.
+    if (depth !== engine._depthTexture && comesOutUpsideDown(cameraTarget(camera, this.scene))) turnUpDown(this.scratch.m);
     if (engine._renderEncoder && engine._endCurrentRenderPass) {
       engine._endCurrentRenderPass();
       this.core.markInto(engine._renderEncoder, { texture: depth, invViewProj: this.scratch.m });
